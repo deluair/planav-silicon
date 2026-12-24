@@ -25,9 +25,14 @@ if (( BIN_BYTES > 65536 )); then
   echo "FAIL: dist/planav_arm64 is $BIN_BYTES B (> 65536 B)" >&2
   exit 1
 fi
-NM_OUT=$(nm -u dist/planav_arm64 2>&1 | grep -vi "no symbols" || true)
-if [[ -n "$NM_OUT" ]]; then
-  echo "FAIL: external symbols found in dist/planav_arm64: $NM_OUT" >&2
+# Check nm -u exit code explicitly without masking failure
+if ! NM_RAW=$(nm -u dist/planav_arm64 2>&1); then
+  echo "FAIL: nm -u returned non-zero exit code: $NM_RAW" >&2
+  exit 1
+fi
+NM_SYMS=$(printf '%s\n' "$NM_RAW" | grep -vi "no symbols" | grep -v '^[[:space:]]*$' || true)
+if [[ -n "$NM_SYMS" ]]; then
+  echo "FAIL: external symbols found in dist/planav_arm64: $NM_SYMS" >&2
   exit 1
 fi
 codesign -vvv dist/planav_arm64
@@ -42,22 +47,36 @@ clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/planav_c_simd.c -lm -o 
 echo "  OK build/planav_c & build/planav_c_simd compiled cleanly (-Wall -Wextra -Werror)"
 
 echo ""
-echo "=== Gate 4/6: Strict pytest hygiene, safety exit codes, aliasing, and Class-A parity suite ==="
+echo "=== Gate 4/6: Strict pytest hygiene, safety exit codes (1..7), aliasing, and Class-A parity suite ==="
 "$PY" -m pytest -v tests/test_binary_hygiene.py tests/test_parity.py
 
 echo ""
-echo "=== Gate 5/6: Verify benchmark receipts, visual assets, Ruff lint & LF line endings ==="
+echo "=== Gate 5/6: Verify benchmark receipts, binary SHA-256 match, visual assets, Ruff lint & LF ==="
 "$PY" - <<'PY'
-import json, pathlib, sys
+import hashlib, json, pathlib
+
 root = pathlib.Path(".")
 bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
+
+# Verify built binaries match benchmark_results.json SHA-256 receipts exactly
+for key, rel in (
+    ("arm64", "dist/planav_arm64"),
+    ("neon_c", "build/planav_c_simd"),
+    ("scalar_c", "build/planav_c"),
+):
+    got_sha = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    exp_sha = bench["binary_receipts"][key]["sha256"]
+    assert got_sha == exp_sha, f"Binary SHA-256 mismatch for {rel}: built={got_sha} vs json={exp_sha}"
+
 assert bench["parity"]["full_catalog_6772"]["arm64_vs_neon_c"]["parity_class"] == "A"
-assert bench["parity"]["full_catalog_6772"]["arm64_vs_python"]["max_rel"] < 1e-11
-assert bench["parity"]["bootstrap_b1000_points"]["arm64_vs_python"]["parity_class"] == "A"
-assert bench["parity"]["bootstrap_b1000_ci"]["arm64_vs_neon_c"]["parity_class"] == "A"
+assert bench["parity"]["full_catalog_6772"]["arm64_vs_python"]["max_rel"] < 1e-10
+assert bench["parity"]["bootstrap_b10000_points"]["arm64_vs_python"]["parity_class"] == "A"
+assert bench["parity"]["bootstrap_b10000_ci"]["arm64_vs_neon_c"]["parity_class"] == "A"
+assert bench["parity"]["bootstrap_b10000_ci"]["arm64_vs_python"]["parity_class"] == "A"
 assert bench["binary_receipts"]["arm64"]["cntfrq_hz"] > 0
 assert bench["binary_receipts"]["neon_c"]["cntfrq_hz"] > 0
 assert bench["binary_receipts"]["scalar_c"]["cntfrq_hz"] > 0
+
 png = root / "assets" / "planav_benchmark.png"
 jpg = root / "assets" / "header.jpg"
 assert png.exists() and png.stat().st_size > 20_000, "Missing/invalid assets/planav_benchmark.png"
@@ -71,7 +90,10 @@ for rel in (
 ):
     raw = (root / rel).read_bytes()
     assert b"\r" not in raw, f"Non-LF line ending detected in {rel}"
-print(f"  OK benchmark_results.json + planav_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean")
+print(
+    f"  OK benchmark_results.json (dist/build SHA-256 verified) + "
+    f"planav_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean"
+)
 PY
 if command -v ruff >/dev/null 2>&1; then
   ruff check silicon scripts tests

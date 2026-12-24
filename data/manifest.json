@@ -1,22 +1,30 @@
 {
-  "schema_version": 1,
-  "generated_utc": "2026-12-24T14:28:37Z",
+  "schema_version": 2,
+  "generated_utc": "2026-12-24T14:56:15Z",
   "sources": {
     "meps": {
       "name": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
       "url": "https://meps.ahrq.gov/mepsweb/data_files/pufs/h256/h256dta.zip",
       "n_persons_raw": 19140,
       "n_persons_positive_weight": 18683,
+      "n_strata": 105,
+      "n_psus": 264,
       "weighted_us_population": 339797629.6,
       "weighted_mean_totexp_usd": 8346.5249,
-      "n_positive_family_income": 18085
+      "n_positive_family_income": 18085,
+      "weighted_share_age_65_plus": 0.187396
     },
     "cms": {
       "name": "CMS Health Insurance Exchange Plan Attributes PUF (PY2026)",
       "url": "https://download.cms.gov/marketplace-puf/2026/plan-attributes-puf.zip",
+      "n_plans_eligible_non_catastrophic": 8328,
+      "n_plans_excluded_missing_fields": 1556,
       "n_plans_total": 6772,
+      "n_states": 30,
       "n_plans_standard_on_exchange": 3202,
       "n_plans_csr_silver": 3570,
+      "n_platinum_plans": 24,
+      "n_platinum_zero_deductible_and_coinsurance": 22,
       "n_benchmark_tier_plans": 8
     }
   },
@@ -30,8 +38,8 @@
       "sha256": "954e697885efcb709aed0be1de14075afe11704bf3447372960d08c879950af2"
     },
     "data/meps_hc256_2024.csv": {
-      "bytes": 1399274,
-      "sha256": "f20ef15502667cb5f0e1d4e843e83ec9f15b871b3513d551aa43d39cfe9f3999"
+      "bytes": 1530069,
+      "sha256": "a4e0f2356f03722bb9986bdc4be941c4a9cfe6870700f96d4e6b2c9e0109be9e"
     },
     "data/cms_py2026_plans.csv": {
       "bytes": 722922,

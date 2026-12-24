@@ -84,7 +84,7 @@ def render_header(out_jpg: pathlib.Path) -> None:
     ax.text(
         px0 - 0.18,
         (py0 + py1) / 2.0,
-        "Household OOP(x)",
+        "Person OOP(x)",
         ha="right",
         va="center",
         rotation=90,

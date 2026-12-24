@@ -1,12 +1,16 @@
-"""Strict mathematical parity, deterministic exit-code safety, aliasing protection,
-unsorted-input handling, and empirical health-economics consistency tests for planav-silicon.
+"""Strict mathematical parity, deterministic exit-code safety (1..7), TOCTOU/hardlink/symlink
+aliasing protection, Astra numerical edge-case regressions, Rao-Wu survey-design SE verification,
+and empirical health-economics consistency tests for planav-silicon.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import os
 import pathlib
+import resource
+import signal
 import struct
 import subprocess
 
@@ -18,6 +22,7 @@ from silicon.oracle import (
     DEFAULT_GAMMAS,
     DEFAULT_STOPLOSS_A,
     DEFAULT_STOPLOSS_U,
+    compute_taylor_se,
     pack_input_bin,
     read_output_bin,
     run_python_oracle,
@@ -53,7 +58,7 @@ def _make_small_valid_bin(path: pathlib.Path, **overrides) -> pathlib.Path:
 
 
 # =============================================================================
-# 1. Exact Deterministic Exit-Code & Safety Tests Across ALL 3 Native Binaries
+# 1. Exact Deterministic Exit-Code & Safety Tests (1..7) Across ALL 3 Binaries
 # =============================================================================
 
 
@@ -85,7 +90,7 @@ def test_exit_2_missing_or_short_input(exe: pathlib.Path, tmp_path: pathlib.Path
 
 
 @pytest.mark.parametrize("exe", ALL_BINS)
-def test_exit_3_corrupt_header_and_truncated_payload(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+def test_exit_3_corrupt_header_bounds_and_truncated_payload(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     valid = _make_small_valid_bin(tmp_path / "valid.bin")
     raw = bytearray(valid.read_bytes())
 
@@ -94,30 +99,38 @@ def test_exit_3_corrupt_header_and_truncated_payload(exe: pathlib.Path, tmp_path
     b = bytearray(raw)
     b[0] ^= 0xFF
     cases.append(("bad_magic", bytes(b)))
-    # Bad version
-    b = bytearray(raw)
-    struct.pack_into("<I", b, 8, 2)
-    cases.append(("bad_ver", bytes(b)))
-    # Non-zero reserved
-    b = bytearray(raw)
-    struct.pack_into("<Q", b, 40, 1)
-    cases.append(("bad_res", bytes(b)))
-    # N == 0, P == 0, S == 0, S == 9, G == 0, G == 5
+    # Bad version (1 and 3; protocol is v2)
+    for bad_v in (1, 3):
+        b = bytearray(raw)
+        struct.pack_into("<I", b, 8, bad_v)
+        cases.append((f"bad_ver_{bad_v}", bytes(b)))
+    # Non-zero reserved[0] and reserved[1] (offsets 48, 56)
+    for off in (48, 56):
+        b = bytearray(raw)
+        struct.pack_into("<Q", b, off, 1)
+        cases.append((f"bad_res_{off}", bytes(b)))
+    # Lower and upper bound violations (N, P, S, G, B, H, C)
     for off, val, name in [
         (12, 0, "n0"),
+        (12, 2_000_001, "n_ovf"),
         (16, 0, "p0"),
+        (16, 100_001, "p_ovf"),
         (20, 0, "s0"),
         (20, 9, "s9"),
         (24, 0, "g0"),
         (24, 5, "g5"),
+        (28, 100_001, "b_ovf"),
+        (40, 0, "h0"),
+        (40, 6, "h_gt_n"),
+        (44, 0, "c_lt_h"),
+        (44, 6, "c_gt_n"),
     ]:
         b = bytearray(raw)
         struct.pack_into("<I", b, off, val)
         cases.append((name, bytes(b)))
-    # Truncated payload
-    cases.append(("truncated", bytes(raw[:-8])))
-    # Trailing garbage
-    cases.append(("trailing", bytes(raw) + b"\x00" * 8))
+    # Truncated & trailing payload
+    cases.append(("truncated", bytes(raw[:-4])))
+    cases.append(("trailing", bytes(raw) + b"\x00" * 4))
 
     for name, payload in cases:
         inp = tmp_path / f"bad_{name}.bin"
@@ -127,7 +140,7 @@ def test_exit_3_corrupt_header_and_truncated_payload(exe: pathlib.Path, tmp_path
 
 
 @pytest.mark.parametrize("exe", ALL_BINS)
-def test_exit_4_input_output_aliasing_path_and_symlink(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+def test_exit_4_aliasing_path_symlink_hardlink_and_open_error(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     inp = _make_small_valid_bin(tmp_path / "in.bin")
     orig_sha = hashlib.sha256(inp.read_bytes()).hexdigest()
 
@@ -136,16 +149,67 @@ def test_exit_4_input_output_aliasing_path_and_symlink(exe: pathlib.Path, tmp_pa
     assert r_same.returncode == 4
     assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
 
-    # Different path string resolving to same (st_dev, st_ino) via symlink
-    sym = tmp_path / "alias_link.bin"
+    # Symlink resolving to same (st_dev, st_ino)
+    sym = tmp_path / "alias_symlink.bin"
     sym.symlink_to(inp)
     r_sym = subprocess.run([str(exe), str(inp), str(sym)], capture_output=True, check=False)
     assert r_sym.returncode == 4
     assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
 
+    # Hard link resolving to same (st_dev, st_ino)
+    hlink = tmp_path / "alias_hardlink.bin"
+    os.link(inp, hlink)
+    r_hl = subprocess.run([str(exe), str(inp), str(hlink)], capture_output=True, check=False)
+    assert r_hl.returncode == 4
+    assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
+
+    # Output path cannot be opened (existing directory) -> exit 4
+    r_dir = subprocess.run([str(exe), str(inp), str(tmp_path)], capture_output=True, check=False)
+    assert r_dir.returncode == 4
+
 
 @pytest.mark.parametrize("exe", ALL_BINS)
-def test_exit_7_nan_inf_and_domain_guards(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+def test_exit_5_write_error_under_fsize_limit(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    inp = _make_small_valid_bin(tmp_path / "in5.bin", B=0)
+
+    def _limit_fsize() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+    r = subprocess.run(
+        [str(exe), str(inp), str(tmp_path / "out5.bin")],
+        preexec_fn=_limit_fsize,
+        capture_output=True,
+        check=False,
+    )
+    assert r.returncode == 5, f"{exe.name}: expected rc=5 under RLIMIT_FSIZE=0, got {r.returncode}"
+
+
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_exit_6_workspace_cap_exceeded(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    # N=250,000, C=250,000, P=16, B=1 -> TILE_BUF alone is 16*9*250,000*8 = 288 MB > 256 MiB cap -> exit 6
+    N = 250_000
+    P = 16
+    inp = pack_input_bin(
+        tmp_path / "oom6.bin",
+        x=np.ones(N, dtype=np.float64),
+        w=np.ones(N, dtype=np.float64),
+        inc=np.full(N, 10_000.0, dtype=np.float64),
+        D=np.full(P, 100.0, dtype=np.float64),
+        c=np.full(P, 0.2, dtype=np.float64),
+        M=np.full(P, 500.0, dtype=np.float64),
+        a=np.array([100.0]),
+        u=np.array([200.0]),
+        gamma=np.array([1e-4]),
+        B=1,
+        seed=1,
+    )
+    r = subprocess.run([str(exe), str(inp), str(tmp_path / "out6.bin")], capture_output=True, check=False)
+    assert r.returncode == 6, f"{exe.name}: expected rc=6 on >256 MiB workspace, got {r.returncode}"
+
+
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_exit_7_nan_inf_domain_survey_and_zero_spend_boot(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     bad_cases: list[tuple[str, dict]] = [
         ("x_nan", {"x": np.array([0.0, math.nan, 100.0, 200.0, 300.0])}),
         ("x_pinf", {"x": np.array([0.0, math.inf, 100.0, 200.0, 300.0])}),
@@ -160,10 +224,23 @@ def test_exit_7_nan_inf_and_domain_guards(exe: pathlib.Path, tmp_path: pathlib.P
         ("c_gt1", {"c": np.array([0.2, 1.01])}),
         ("c_neg", {"c": np.array([-0.01, 0.2])}),
         ("M_lt_D", {"D": np.array([5000.0, 6000.0]), "M": np.array([4000.0, 9000.0])}),
-        ("a_neg", {"a": np.array([-10.0, 100.0]) , "u": np.array([100.0, 200.0])}),
+        ("a_neg", {"a": np.array([-10.0, 100.0]), "u": np.array([100.0, 200.0])}),
         ("gamma_zero", {"gamma": np.array([0.0, 1e-4])}),
-        ("gamma_huge", {"gamma": np.array([0.1, 1e-4])}),  # 0.1 * 9000 = 900 > 600 guard
+        ("gamma_huge", {"gamma": np.array([0.1, 1e-4])}),
         ("all_x_zero", {"x": np.zeros(5)}),
+        ("cid_oob", {"cluster_id": np.array([0, 1, 2, 3, 5], dtype="<u4"), "stratum_sizes": np.array([5], dtype="<u4")}),
+        ("ss_zero", {"cluster_id": np.array([0, 0, 1, 1, 2], dtype="<u4"), "stratum_sizes": np.array([3, 0], dtype="<u4")}),
+        # Astra MAJOR #2 regression: zero-expenditure bootstrap replicate MUST exit 7 (never silent NaN!)
+        (
+            "zero_spend_boot",
+            {
+                "x": np.array([0.0, 1.0]),
+                "w": np.array([1.0, 1.0]),
+                "inc": np.array([100.0, 100.0]),
+                "B": 2,
+                "seed": 2,
+            },
+        ),
     ]
     for name, ov in bad_cases:
         inp = _make_small_valid_bin(tmp_path / f"dom_{name}.bin", **ov)
@@ -172,17 +249,80 @@ def test_exit_7_nan_inf_and_domain_guards(exe: pathlib.Path, tmp_path: pathlib.P
 
 
 # =============================================================================
-# 2. Edge Cases: Unsorted Input, Odd N=1/N=3, S=6 (>4), G=1/G=3, B=1/B=5, All inc<=0
+# 2. Astra Numerical Regression Tests (P95 Reduction Order & CARA Tiny-Gamma)
 # =============================================================================
 
 
-def test_unsorted_input_and_edge_dimensions(tmp_path: pathlib.Path) -> None:
+def test_astra_p95_reduction_order_4way_agreement(tmp_path: pathlib.Path) -> None:
+    """Astra MAJOR #3: [1, 2, 3, 100] with weights [.002, .001, .016, .001] must give P95 == 3.0 everywhere."""
+    x = np.array([1.0, 2.0, 3.0, 100.0])
+    w = np.array([0.002, 0.001, 0.016, 0.001])
+    inc = np.full(4, 1000.0)
+    D = np.array([100.0])
+    c = np.array([0.0])
+    M = np.array([100.0])
+
+    inp = pack_input_bin(tmp_path / "p95.bin", x, w, inc, D, c, M, B=0)
+    py = run_python_oracle(x, w, inc, D, c, M, B=0)
+    assert py["p95"][0] == 3.0
+
+    for exe in (BIN_ARM64, BIN_NEON_C, BIN_SCALAR_C):
+        outp = tmp_path / f"p95_{exe.name}.bin"
+        subprocess.run([str(exe), str(inp), str(outp)], check=True, capture_output=True)
+        res = read_output_bin(outp)
+        assert res["p95"][0] == 3.0, f"{exe.name} P95={res['p95'][0]} != 3.0"
+
+
+def test_astra_cara_tiny_gamma_stability_point_and_bootstrap(tmp_path: pathlib.Path) -> None:
+    """Astra MAJOR #4: equal-weight OOP [0, 1000] at gamma=1e-20 must return ~1.25e-15 (not $500!)."""
+    x = np.array([0.0, 1000.0])
+    w = np.array([1.0, 1.0])
+    inc = np.array([10_000.0, 10_000.0])
+    D = np.array([1000.0])
+    c = np.array([0.0])
+    M = np.array([1000.0])
+    gamma = np.array([1e-20, 1e-9, 1e-7, 1e-4])
+
+    inp = pack_input_bin(tmp_path / "cara.bin", x, w, inc, D, c, M, gamma=gamma, B=0)
+    py = run_python_oracle(x, w, inc, D, c, M, gamma=gamma, B=0)
+    assert abs(py["cara"][0, 0] - 1.25e-15) / 1.25e-15 < 1e-14
+
+    for exe in (BIN_ARM64, BIN_NEON_C, BIN_SCALAR_C):
+        outp = tmp_path / f"cara_{exe.name}.bin"
+        subprocess.run([str(exe), str(inp), str(outp)], check=True, capture_output=True)
+        res = read_output_bin(outp)
+        assert abs(res["cara"][0, 0] - 1.25e-15) / 1.25e-15 < 1e-12
+        rel = float(np.max(np.abs(res["cara"] - py["cara"]) / np.maximum(np.abs(py["cara"]), 1e-300)))
+        assert rel < 1e-12, f"{exe.name} CARA tiny-gamma point rel err {rel}"
+
+    # Also verify tiny-gamma WITH bootstrap (unsorted, mixed small + regular gamma)
+    x4 = np.array([0.0, 1000.0, 200.0, 800.0])
+    w4 = np.ones(4)
+    g3 = np.array([1e-20, 1e-8, 1e-4])
+    inp_b = pack_input_bin(tmp_path / "cara_b.bin", x4, w4, np.full(4, 1e4), D, c, M, gamma=g3, B=50, seed=42)
+    py_b = run_python_oracle(x4, w4, np.full(4, 1e4), D, c, M, gamma=g3, B=50, seed=42)
+    for exe in (BIN_ARM64, BIN_NEON_C, BIN_SCALAR_C):
+        outp = tmp_path / f"cara_b_{exe.name}.bin"
+        subprocess.run([str(exe), str(inp_b), str(outp)], check=True, capture_output=True)
+        res = read_output_bin(outp)
+        bt_rel = float(np.max(np.abs(res["boot_raw"] - py_b["boot_raw"]) / np.maximum(np.abs(py_b["boot_raw"]), 1.0)))
+        assert bt_rel < 1e-12, f"{exe.name} tiny-gamma bootstrap rel err {bt_rel}"
+
+
+# =============================================================================
+# 3. Edge Cases: Unsorted Multi-Stratum Input, Singleton Stratum, S=6, G=3, B=5, N=1
+# =============================================================================
+
+
+def test_unsorted_multistratum_and_edge_dimensions(tmp_path: pathlib.Path) -> None:
     rng = np.random.default_rng(42)
-    # Test unsorted N=17, P=3, S=6 (>4 extra stop-loss loop), G=3 (odd ln_2d pair), B=5 (non-mult of 4)
     N = 17
     x = rng.exponential(scale=12000.0, size=N)
     w = rng.uniform(500.0, 5000.0, size=N)
     inc = rng.uniform(-10000.0, 120000.0, size=N)
+    # 3 strata: stratum 1 has 2 PSUs, stratum 2 has 1 PSU (singleton), stratum 3 has 4 PSUs -> C=7
+    stratum = np.array([1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3])
+    psu = np.array([1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 4])
     D = np.array([0.0, 2500.0, 8000.0])
     c = np.array([0.2, 0.3, 0.5])
     M = np.array([3000.0, 7500.0, 10000.0])
@@ -190,8 +330,12 @@ def test_unsorted_input_and_edge_dimensions(tmp_path: pathlib.Path) -> None:
     u = np.array([4000.0, 10000.0, 20000.0, 50000.0, 100000.0, 200000.0])
     gamma = np.array([1e-4, 4e-4, 9e-4])
 
-    inp = pack_input_bin(tmp_path / "edge.bin", x, w, inc, D, c, M, a=a, u=u, gamma=gamma, B=5, seed=777)
-    py = run_python_oracle(x, w, inc, D, c, M, a=a, u=u, gamma=gamma, B=5, seed=777)
+    inp = pack_input_bin(
+        tmp_path / "edge.bin", x, w, inc, D, c, M, a=a, u=u, gamma=gamma, B=5, seed=777, stratum=stratum, psu=psu
+    )
+    py = run_python_oracle(
+        x, w, inc, D, c, M, a=a, u=u, gamma=gamma, B=5, seed=777, stratum=stratum, psu=psu
+    )
 
     for exe in (BIN_ARM64, BIN_NEON_C, BIN_SCALAR_C):
         outp = tmp_path / f"edge_{exe.name}.bin"
@@ -201,9 +345,11 @@ def test_unsorted_input_and_edge_dimensions(tmp_path: pathlib.Path) -> None:
         pt_rel = float(np.max(np.abs(res["points_raw"] - py["points_raw"]) / np.maximum(np.abs(py["points_raw"]), 1.0)))
         bt_rel = float(np.max(np.abs(res["boot_raw"] - py["boot_raw"]) / np.maximum(np.abs(py["boot_raw"]), 1.0)))
         assert pt_rel < 1e-12, f"{exe.name} edge point rel err {pt_rel}"
-        assert bt_rel < 1e-11, f"{exe.name} edge boot rel err {bt_rel}"
+        assert bt_rel < 1e-12, f"{exe.name} edge boot rel err {bt_rel}"
 
-    # Minimal N=1, G=1, B=1, all inc <= 0 (catastrophic must be 0.0, SE must be 0.0)
+
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_minimal_n1_all_binaries(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     inp1 = pack_input_bin(
         tmp_path / "n1.bin",
         x=np.array([5000.0]),
@@ -218,32 +364,36 @@ def test_unsorted_input_and_edge_dimensions(tmp_path: pathlib.Path) -> None:
         B=1,
         seed=1,
     )
-    out1 = tmp_path / "n1_arm64.bin"
-    subprocess.run([str(BIN_ARM64), str(inp1), str(out1)], check=True, capture_output=True)
+    out1 = tmp_path / f"n1_{exe.name}.bin"
+    subprocess.run([str(exe), str(inp1), str(out1)], check=True, capture_output=True)
     res1 = read_output_bin(out1)
     assert res1["catastrophic"][0] == 0.0
     assert res1["mean_oop"][0] == pytest.approx(1800.0, rel=1e-15)
     assert res1["av"][0] == pytest.approx(3200.0 / 5000.0, rel=1e-15)
-    assert res1["boot_raw"][0, 0] == 0.0  # SE == 0 when B == 1
+    assert res1["cara"][0, 0] == 0.0
+    assert res1["boot_raw"][0, 0] == 0.0
 
 
 # =============================================================================
-# 3. Full Real-Data Class-A Parity (AHRQ MEPS HC-256 2024 + CMS PY2026 Plans)
+# 4. Real-Data Class-A Parity (All 3 Binaries), Rao-Wu vs Taylor SE & Monotonicity
 # =============================================================================
 
 
-def test_real_meps_cms_parity_and_economic_monotonicity(tmp_path: pathlib.Path) -> None:
+def test_real_meps_cms_parity_taylor_se_and_monotonicity(tmp_path: pathlib.Path) -> None:
     meps = pd.read_csv(ROOT / "data" / "meps_hc256_2024.csv")
     plans = pd.read_csv(ROOT / "data" / "cms_py2026_benchmark_plans.csv")
     x = meps["TOTEXP24"].to_numpy(dtype=np.float64)
     w = meps["PERWT24F"].to_numpy(dtype=np.float64)
     inc = meps["FAMINC24"].to_numpy(dtype=np.float64)
+    st = meps["VARSTR"].to_numpy(dtype=np.int64)
+    ps = meps["VARPSU"].to_numpy(dtype=np.int64)
     D = plans["deductible"].to_numpy(dtype=np.float64)
     c = plans["coinsurance"].to_numpy(dtype=np.float64)
     M = plans["moop"].to_numpy(dtype=np.float64)
 
-    inp = pack_input_bin(tmp_path / "real.bin", x, w, inc, D, c, M, B=200, seed=20261224)
-    py = run_python_oracle(x, w, inc, D, c, M, B=200, seed=20261224)
+    inp = pack_input_bin(tmp_path / "real.bin", x, w, inc, D, c, M, B=1000, seed=20261224, stratum=st, psu=ps)
+    py = run_python_oracle(x, w, inc, D, c, M, B=1000, seed=20261224, stratum=st, psu=ps)
+    taylor = compute_taylor_se(x, w, D, c, M, st, ps)
 
     outs = {}
     for name, exe in [("arm64", BIN_ARM64), ("neon_c", BIN_NEON_C), ("scalar_c", BIN_SCALAR_C)]:
@@ -254,11 +404,11 @@ def test_real_meps_cms_parity_and_economic_monotonicity(tmp_path: pathlib.Path) 
         assert outs[name]["elapsed_ns"] > 0
 
     arm = outs["arm64"]
-    # Class-A (< 1e-12) parity vs independent Python NumPy/SciPy logsumexp oracle on all point metrics
+    # Class-A (< 1e-12) parity vs independent Python NumPy/SciPy oracle on BOTH point & bootstrap outputs
     pt_rel_py = float(np.max(np.abs(arm["points_raw"] - py["points_raw"]) / np.maximum(np.abs(py["points_raw"]), 1.0)))
     bt_rel_py = float(np.max(np.abs(arm["boot_raw"] - py["boot_raw"]) / np.maximum(np.abs(py["boot_raw"]), 1.0)))
     assert pt_rel_py < 1e-12, f"Point parity vs Python failed Class A: {pt_rel_py:.3e}"
-    assert bt_rel_py < 1e-11, f"Bootstrap parity vs Python failed: {bt_rel_py:.3e}"
+    assert bt_rel_py < 1e-12, f"Bootstrap parity vs Python failed Class A: {bt_rel_py:.3e}"
 
     # Machine-epsilon parity vs matched NEON-C
     pt_rel_nc = float(
@@ -270,7 +420,25 @@ def test_real_meps_cms_parity_and_economic_monotonicity(tmp_path: pathlib.Path) 
     assert pt_rel_nc < 1e-14, f"Point parity vs NEON-C: {pt_rel_nc:.3e}"
     assert bt_rel_nc < 1e-14, f"Bootstrap parity vs NEON-C: {bt_rel_nc:.3e}"
 
-    # Economic consistency checks across the 8 tiers (Bronze, ExpBronze, Silver, CSR73, CSR87, CSR94, Gold, Platinum)
+    # Explicit real-data parity assertions for Scalar-C (Astra MINOR #11)
+    pt_rel_sc = float(
+        np.max(np.abs(arm["points_raw"] - outs["scalar_c"]["points_raw"]) / np.maximum(np.abs(outs["scalar_c"]["points_raw"]), 1.0))
+    )
+    bt_rel_sc = float(
+        np.max(np.abs(arm["boot_raw"] - outs["scalar_c"]["boot_raw"]) / np.maximum(np.abs(outs["scalar_c"]["boot_raw"]), 1.0))
+    )
+    assert pt_rel_sc < 1e-11, f"Point parity vs Scalar-C: {pt_rel_sc:.3e}"
+    assert bt_rel_sc < 1e-12, f"Bootstrap parity vs Scalar-C: {bt_rel_sc:.3e}"
+
+    # Design-based Rao-Wu SE consistency against exact Taylor-linearized SEs (within 5% at B=1,000)
+    for p in range(len(plans)):
+        if taylor["mean_oop_se"][p] > 0.0:
+            rw_oop_se = arm["boot_raw"][p, 3]
+            rw_av_se = arm["boot_raw"][p, 0]
+            assert abs(rw_oop_se - taylor["mean_oop_se"][p]) / taylor["mean_oop_se"][p] < 0.05
+            assert abs(rw_av_se - taylor["av_se"][p]) / taylor["av_se"][p] < 0.05
+
+    # Economic consistency checks across the 8 tiers
     by_tier = {row["tier"]: idx for idx, row in plans.iterrows()}
     av = arm["av"]
     assert av[by_tier["Bronze"]] < av[by_tier["Expanded Bronze"]] < av[by_tier["Silver"]] < av[by_tier["Gold"]] < av[by_tier["Platinum"]]

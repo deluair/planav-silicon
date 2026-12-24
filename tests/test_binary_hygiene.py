@@ -1,4 +1,4 @@
-"""Strict Mach-O binary hygiene, disassembly reg-31/NaN/x18 safety, manifest SHA-256,
+"""Strict Mach-O binary hygiene, disassembly reg-31/NaN/x18 safety, fail-closed manifest SHA-256,
 LF consistency, and zero-personal-path/email/machine leak checks for planav-silicon.
 """
 
@@ -49,21 +49,17 @@ def test_disassembly_neon_reg31_nan_and_x18_safety() -> None:
     lines = [ln for ln in dis.splitlines() if ln.startswith("00000001")]
     assert len(lines) >= 500, f"Disassembly unexpectedly short: {len(lines)}"
 
-    # Zero undefined / raw .long words
     bad_undef = [ln for ln in lines if ".long" in ln.lower() or "\tudf\t" in ln.lower()]
     assert len(bad_undef) == 0, f"Undefined/unrecognized opcodes: {bad_undef}"
 
-    # Genuine 128-bit NEON .2d opcodes across adjudication, exp_2d, ln_2d, and bootstrap
     neon_2d_lines = [ln for ln in lines if ".2d" in ln]
     assert len(neon_2d_lines) >= 120, f"Expected >= 120 NEON .2d opcodes, got {len(neon_2d_lines)}"
     for req_op in ("fmin.2d", "fmax.2d", "fsub.2d", "fmla.2d", "fcmgt.2d", "shl.2d", "sshr.2d", "scvtf.2d"):
         assert any(req_op in ln for ln in lines), f"Missing required NEON opcode: {req_op}"
 
-    # Zero NaN-swallowing fmaxnm / fminnm
     bad_fmaxnm = [ln for ln in lines if "fmaxnm" in ln or "fminnm" in ln]
     assert len(bad_fmaxnm) == 0, f"Forbidden NaN-swallowing fmaxnm/fminnm found: {bad_fmaxnm}"
 
-    # Full reg-31, Darwin x18, and unordered FP branch scan
     reg31_bad = []
     x18_bad = []
     unordered_fp_branch = []
@@ -95,7 +91,7 @@ def test_disassembly_neon_reg31_nan_and_x18_safety() -> None:
 
 def test_pinned_manifest_hashes_and_lf_readonly() -> None:
     res = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "fetch_data.py")],
+        [sys.executable, str(ROOT / "scripts" / "fetch_data.py"), "--verify"],
         capture_output=True,
         text=True,
         check=False,
@@ -103,9 +99,19 @@ def test_pinned_manifest_hashes_and_lf_readonly() -> None:
     assert res.returncode == 0, f"fetch_data.py --verify failed: {res.stderr}"
 
     manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
-    assert len(manifest["files"]) >= 5
-    assert manifest["sources"]["meps"]["n_persons_positive_weight"] == 18683
-    assert manifest["sources"]["cms"]["n_plans_total"] == 6772
+    assert len(manifest["files"]) == 5
+    meps_meta = manifest["sources"]["meps"]
+    cms_meta = manifest["sources"]["cms"]
+    assert meps_meta["n_persons_positive_weight"] == 18683
+    assert meps_meta["n_strata"] == 105
+    assert meps_meta["n_psus"] == 264
+    assert cms_meta["n_plans_eligible_non_catastrophic"] == 8328
+    assert cms_meta["n_plans_excluded_missing_fields"] == 1556
+    assert cms_meta["n_plans_total"] == 6772
+    assert cms_meta["n_states"] == 30
+    assert cms_meta["n_platinum_plans"] == 24
+    assert cms_meta["n_platinum_zero_deductible_and_coinsurance"] == 22
+
     for rel_path, meta in manifest["files"].items():
         p = ROOT / rel_path
         assert p.exists(), f"Manifest file missing: {rel_path}"
@@ -116,8 +122,13 @@ def test_pinned_manifest_hashes_and_lf_readonly() -> None:
             assert b"\r" not in raw, f"CRLF detected in {rel_path}"
 
 
-def test_fetch_data_fails_closed_on_corrupt_manifest(tmp_path: pathlib.Path) -> None:
-    # Import fetch_data in a subprocess with monkeypatched MANIFEST_PATH pointing to empty/bad JSON
+def test_fetch_data_fails_closed_on_corrupt_subset_and_conflicting_flags(tmp_path: pathlib.Path) -> None:
+    real_manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
+    one_key = "data/cms_py2026_benchmark_plans.csv"
+    subset_manifest = {"files": {one_key: real_manifest["files"][one_key]}}
+    subset_path = tmp_path / "subset_manifest.json"
+    subset_path.write_text(json.dumps(subset_manifest), encoding="utf-8")
+
     code = (
         "import pathlib, sys\n"
         f"sys.path.insert(0, {str(ROOT)!r})\n"
@@ -126,11 +137,22 @@ def test_fetch_data_fails_closed_on_corrupt_manifest(tmp_path: pathlib.Path) -> 
         "p.write_text('{\"files\": {}}', encoding='utf-8')\n"
         "fd.MANIFEST_PATH = p\n"
         "assert fd.verify_manifest() == 1\n"
+        f"fd.MANIFEST_PATH = pathlib.Path({str(subset_path)!r})\n"
+        "assert fd.verify_manifest() == 1, 'Subset manifest must fail closed'\n"
         f"fd.MANIFEST_PATH = pathlib.Path({str(tmp_path / 'missing.json')!r})\n"
         "assert fd.verify_manifest() == 1\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"fail-closed check failed: {res.stderr}"
+
+    # Combining --verify and --refresh must be rejected by argparse (mutually exclusive)
+    res_cli = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "fetch_data.py"), "--verify", "--refresh"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cli.returncode != 0, "--verify --refresh must be mutually exclusive"
 
 
 def test_zero_personal_leaks_and_zero_github_workflows() -> None:

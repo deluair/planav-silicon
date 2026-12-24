@@ -53,6 +53,16 @@ TEXT_FILES = {
     "data/cms_py2026_benchmark_plans.csv",
 }
 
+EXPECTED_MANIFEST_FILES = frozenset(
+    {
+        "data/raw/h256dta.zip",
+        "data/raw/plan-attributes-puf.zip",
+        "data/meps_hc256_2024.csv",
+        "data/cms_py2026_plans.csv",
+        "data/cms_py2026_benchmark_plans.csv",
+    }
+)
+
 
 def sha256_file(path: pathlib.Path) -> tuple[str, int]:
     raw = path.read_bytes()
@@ -90,10 +100,19 @@ def verify_manifest() -> int:
         print(f"FAIL: corrupt manifest JSON: {exc}", file=sys.stderr)
         return 1
     files = manifest.get("files")
-    if not isinstance(files, dict) or len(files) == 0:
-        print("FAIL: manifest has empty or missing 'files' map", file=sys.stderr)
+    if not isinstance(files, dict) or set(files.keys()) != EXPECTED_MANIFEST_FILES:
+        got_keys = sorted(files.keys()) if isinstance(files, dict) else []
+        print(
+            f"FAIL: manifest 'files' keys {got_keys} do not match exact required set "
+            f"{sorted(EXPECTED_MANIFEST_FILES)}",
+            file=sys.stderr,
+        )
         return 1
-    for rel, meta in files.items():
+    for rel in sorted(EXPECTED_MANIFEST_FILES):
+        meta = files[rel]
+        if not isinstance(meta, dict):
+            print(f"FAIL: invalid metadata for {rel}", file=sys.stderr)
+            return 1
         p = ROOT / rel
         if not p.is_file():
             print(f"FAIL: missing pinned file {rel}", file=sys.stderr)
@@ -129,6 +148,17 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
         if src_cms.is_file() and not cms_zip.is_file():
             cms_zip.write_bytes(src_cms.read_bytes())
 
+    prev_raw_hashes: dict[str, str] = {}
+    if MANIFEST_PATH.is_file():
+        try:
+            old_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            for rel in ("data/raw/h256dta.zip", "data/raw/plan-attributes-puf.zip"):
+                old_sha = old_manifest.get("files", {}).get(rel, {}).get("sha256")
+                if isinstance(old_sha, str):
+                    prev_raw_hashes[rel] = old_sha
+        except Exception:
+            pass
+
     if not meps_zip.is_file():
         print(f"Downloading AHRQ MEPS HC-256 (2024) from {MEPS_URL} ...")
         _download(MEPS_URL, meps_zip)
@@ -136,7 +166,19 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
         print(f"Downloading CMS PY2026 Plan Attributes PUF from {CMS_URL} ...")
         _download(CMS_URL, cms_zip)
 
-    # 1. Extract clean AHRQ MEPS 2024 person-level expenditure & income file
+    for rel, path in (("data/raw/h256dta.zip", meps_zip), ("data/raw/plan-attributes-puf.zip", cms_zip)):
+        cur_sha, _ = sha256_file(path)
+        if rel in prev_raw_hashes:
+            if cur_sha == prev_raw_hashes[rel]:
+                print(f"  RAW CHECK {rel}: unchanged ({cur_sha[:16]}...)")
+            else:
+                print(
+                    f"  WARNING {rel}: upstream hash CHANGED from {prev_raw_hashes[rel][:16]}... "
+                    f"to {cur_sha[:16]}...",
+                    file=sys.stderr,
+                )
+
+    # 1. Extract clean AHRQ MEPS 2024 person-level expenditure, income & survey-design file
     with zipfile.ZipFile(meps_zip) as zf:
         dta_name = [n for n in zf.namelist() if n.lower().endswith(".dta")][0]
         with zf.open(dta_name) as f:
@@ -151,6 +193,8 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
         "POVLEV24",
         "INSCOV24",
         "AGELAST",
+        "VARSTR",
+        "VARPSU",
     ]
     meps = meps_raw[keep_meps].copy()
     meps = meps[meps["PERWT24F"] > 0].copy()
@@ -162,6 +206,10 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
     meps["POVLEV24"] = meps["POVLEV24"].astype(np.float64)
     meps["INSCOV24"] = meps["INSCOV24"].astype(int)
     meps["AGELAST"] = meps["AGELAST"].astype(int)
+    assert not meps["VARSTR"].isna().any() and not meps["VARPSU"].isna().any()
+    meps["VARSTR"] = meps["VARSTR"].astype(int)
+    meps["VARPSU"] = meps["VARPSU"].astype(int)
+    assert (meps["VARSTR"] > 0).all() and (meps["VARPSU"] > 0).all()
     assert np.isfinite(meps[["TOTEXP24", "TOTSLF24", "PERWT24F", "FAMINC24", "POVLEV24"]].to_numpy()).all()
     assert (meps["TOTEXP24"] >= 0).all()
     assert (meps["PERWT24F"] > 0).all()
@@ -198,6 +246,7 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
 
     cms["tier"] = cms.apply(classify_tier, axis=1)
     cms = cms[cms["tier"].notna()].copy()
+    n_plans_eligible = int(len(cms))
     cms["deductible"] = cms["TEHBDedInnTier1Individual"].map(_parse_usd)
     cms["coinsurance"] = cms["TEHBDedInnTier1Coinsurance"].map(_parse_pct)
     cms["moop"] = cms["TEHBInnTier1IndividualMOOP"].map(_parse_usd)
@@ -236,11 +285,8 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
 
     # 3. Deterministic representative benchmark catalog (8 real CMS PY2026 plans, 1 per tier):
     #    For each of the 8 tiers (Bronze, Expanded Bronze, Silver, CSR-73/87/94, Gold, Platinum),
-    #    select the real CMS plan minimizing standardized L1 distance to the tier's median (D, c, M, cms_av).
-    #    For Platinum (where most plans use fixed copays with D=0, c=0), pick the plan with positive coinsurance
-    #    closest to median CMS AV so the 3-parameter schedule reflects genuine coinsurance cost sharing, AND
-    #    also include a second Platinum zero-deductible plan — wait: keep 1 canonical median plan per tier
-    #    for all 8 tiers (purely deterministic, zero cherry-picking) + let's verify Platinum's median plan!
+    #    select the single real CMS plan minimizing standardized L1 distance to the tier's
+    #    median (deductible, coinsurance, MOOP, CMS AV) with deterministic PlanId tie-breaking.
     bench_rows = []
     for tier_name in sorted(TIER_ORDER, key=TIER_ORDER.__getitem__):
         g = cms_out[cms_out["tier"] == tier_name].copy()
@@ -280,8 +326,13 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
 
     w_tot = float(meps["PERWT24F"].sum())
     w_mean_exp = float((meps["PERWT24F"] * meps["TOTEXP24"]).sum() / w_tot)
+    n_strata = int(meps["VARSTR"].nunique())
+    n_psus = int(len(meps.groupby(["VARSTR", "VARPSU"])))
+    age65_w_share = float(meps.loc[meps["AGELAST"] >= 65, "PERWT24F"].sum() / w_tot)
+    plat_df = cms_out[cms_out["tier"] == "Platinum"]
+    n_plat_zero_dc = int(((plat_df["deductible"] == 0.0) & (plat_df["coinsurance"] == 0.0)).sum())
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": {
             "meps": {
@@ -289,16 +340,24 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
                 "url": MEPS_URL,
                 "n_persons_raw": int(len(meps_raw)),
                 "n_persons_positive_weight": int(len(meps)),
+                "n_strata": n_strata,
+                "n_psus": n_psus,
                 "weighted_us_population": round(w_tot, 2),
                 "weighted_mean_totexp_usd": round(w_mean_exp, 4),
                 "n_positive_family_income": int((meps["FAMINC24"] > 0).sum()),
+                "weighted_share_age_65_plus": round(age65_w_share, 6),
             },
             "cms": {
                 "name": "CMS Health Insurance Exchange Plan Attributes PUF (PY2026)",
                 "url": CMS_URL,
+                "n_plans_eligible_non_catastrophic": n_plans_eligible,
+                "n_plans_excluded_missing_fields": int(n_plans_eligible - len(cms_out)),
                 "n_plans_total": int(len(cms_out)),
+                "n_states": int(cms_out["StateCode"].nunique()),
                 "n_plans_standard_on_exchange": int((cms_out["is_standard"] == 1).sum()),
                 "n_plans_csr_silver": int((cms_out["is_standard"] == 0).sum()),
+                "n_platinum_plans": int(len(plat_df)),
+                "n_platinum_zero_deductible_and_coinsurance": n_plat_zero_dc,
                 "n_benchmark_tier_plans": int(len(bench_df)),
             },
         },
@@ -311,8 +370,9 @@ def refresh_data(reuse_local_raw: pathlib.Path | None = None) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify or refresh pinned MEPS HC-256 + CMS PY2026 datasets.")
-    ap.add_argument("--verify", action="store_true", help="Read-only SHA-256 & LF verification (default).")
-    ap.add_argument("--refresh", action="store_true", help="Download primary sources and rebuild CSVs/manifest.")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Read-only SHA-256 & LF verification (default).")
+    mode.add_argument("--refresh", action="store_true", help="Download primary sources and rebuild CSVs/manifest.")
     ap.add_argument("--local-raw-dir", type=pathlib.Path, default=None, help="Optional cached raw zip directory.")
     args = ap.parse_args()
     if args.refresh:

@@ -18,6 +18,7 @@ SYS_CLOSE = 6
 SYS_MUNMAP = 73
 SYS_MMAP = 197
 SYS_LSEEK = 199
+SYS_FTRUNCATE = 201
 SYS_STAT64 = 338
 SYS_FSTAT64 = 339
 
@@ -26,6 +27,7 @@ PROT_READ = 1
 PROT_WRITE = 2
 MAP_PRIVATE = 0x0002
 MAP_ANON = 0x1000
+O_WRONLY_CREAT = 0x201
 O_WRONLY_CREAT_TRUNC = 0x601
 FILE_MODE_644 = 0o644
 SEEK_END = 2
@@ -384,18 +386,24 @@ def emit_check_not_same_file_subroutine(asm: Arm64Asm, fn_label: str = "_check_n
 
 
 def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> None:
-    """Create/truncate file and write full buffer in a partial-write-safe loop.
+    """Open destination WITHOUT O_TRUNC, verify non-alias via fstat64(fd), ftruncate(fd, 0), and write.
 
-    Input:  x0 = path_ptr, x1 = buf_ptr, x2 = total_len
-    Preserves x19-x28, FP, LR. Exits with code 4 on open error, 5 on write error.
+    Eliminates TOCTOU input-destruction race: truncation occurs ONLY AFTER fstat64 on the open
+    descriptor confirms `(ost.st_dev, ost.st_ino) != (in_dev, in_ino)`.
+
+    Input:  x0 = path_ptr, x1 = buf_ptr, x2 = total_len, x3 = in_dev (u32 zero-ext), x4 = in_ino (u64)
+    Preserves x19-x28, FP, LR. Exits with code 4 on open/fstat/alias error, 5 on ftruncate/write error.
     """
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
-    asm.mov(9, 1)  # x9 = cur_ptr
-    asm.mov(10, 2)  # x10 = rem
+    asm.sub_imm(SP, SP, 176)  # [SP+0]=in_dev, [SP+8]=in_ino, [SP+16..159]=stat64 (144 B)
+    asm.mov(9, 1)             # x9 = cur_ptr
+    asm.mov(10, 2)            # x10 = rem
+    asm.str(3, SP, 0)         # save in_dev
+    asm.str(4, SP, 8)         # save in_ino
 
-    # fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0o644)
-    asm.movz(1, O_WRONLY_CREAT_TRUNC)
+    # 1. fd = open(path, O_WRONLY | O_CREAT, 0o644)  -- NO O_TRUNC!
+    asm.movz(1, O_WRONLY_CREAT)
     asm.movz(2, FILE_MODE_644)
     asm.movz(16, SYS_OPEN)
     asm.svc(0x80)
@@ -403,8 +411,52 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.b_cond("cc", ok_open)
     emit_exit(asm, 4)
     asm.label(ok_open)
-    asm.mov(11, 0)  # x11 = fd
+    asm.mov(11, 0)            # x11 = fd
 
+    # 2. fstat64(fd, SP + 16) on the OPEN descriptor before any truncation
+    asm.mov(0, 11)
+    asm.add_imm(1, SP, 16)
+    asm.movz(16, SYS_FSTAT64)
+    asm.svc(0x80)
+    ok_fstat = f"{fn_label}_fstat_ok"
+    asm.b_cond("cc", ok_fstat)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 4)
+    asm.label(ok_fstat)
+
+    # Compare (ost.st_dev, ost.st_ino) vs (in_dev, in_ino)
+    asm.ldr_w(12, SP, 16)     # ost.st_dev (offset 0, 4 B)
+    asm.ldr(13, SP, 24)       # ost.st_ino (offset 8, 8 B)
+    asm.ldr(14, SP, 0)        # in_dev
+    asm.ldr(15, SP, 8)        # in_ino
+    not_alias = f"{fn_label}_not_alias"
+    asm.cmp(12, 14)
+    asm.b_cond("ne", not_alias)
+    asm.cmp(13, 15)
+    asm.b_cond("ne", not_alias)
+    # Alias detected on open fd: close without truncating and exit 4!
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 4)
+
+    # 3. Safe to truncate now: ftruncate(fd, 0)
+    asm.label(not_alias)
+    asm.mov(0, 11)
+    asm.movz(1, 0)
+    asm.movz(16, SYS_FTRUNCATE)
+    asm.svc(0x80)
+    ok_trunc = f"{fn_label}_trunc_ok"
+    asm.b_cond("cc", ok_trunc)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 5)
+    asm.label(ok_trunc)
+
+    # 4. Partial-write-safe write loop
     loop_lbl = f"{fn_label}_loop"
     done_lbl = f"{fn_label}_done"
     asm.label(loop_lbl)
@@ -416,9 +468,15 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.svc(0x80)
     ok_w = f"{fn_label}_w_ok"
     asm.b_cond("cc", ok_w)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
     emit_exit(asm, 5)
     asm.label(ok_w)
     asm.cbnz(0, f"{fn_label}_w_nonzero")
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
     emit_exit(asm, 5)
     asm.label(f"{fn_label}_w_nonzero")
     asm.add(9, 9, 0)
@@ -429,5 +487,6 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.mov(0, 11)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
+    asm.add_imm(SP, SP, 176)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
