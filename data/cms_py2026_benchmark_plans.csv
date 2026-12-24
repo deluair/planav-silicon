@@ -1,0 +1,9 @@
+PlanId,StateCode,MetalLevel,CSRVariationType,tier,is_standard,PlanType,deductible,coinsurance,moop,cms_av
+11269WY0070026-01,WY,Bronze,Standard Bronze On Exchange Plan,Bronze,1,PPO,10600.0,0.0,10600.0,0.584594755
+11269WY0170020-01,WY,Expanded Bronze,Standard Bronze On Exchange Plan,Expanded Bronze,1,PPO,7500.0,0.5,10000.0,0.641164683
+29276OH0970008-01,OH,Silver,Standard Silver On Exchange Plan,Silver,1,HMO,6000.0,0.4,8900.0,0.7001000000000001
+11269WY0170018-04,WY,Silver,73% AV Level Silver Plan,Silver CSR-73,0,PPO,3000.0,0.4,7400.0,0.7307023609354409
+11269WY0170018-05,WY,Silver,87% AV Level Silver Plan,Silver CSR-87,0,PPO,700.0,0.3,3300.0,0.870442632
+64353OH0010002-06,OH,Silver,94% AV Level Silver Plan,Silver CSR-94,0,HMO,0.0,0.25,2000.0,0.941797465
+11269WY0170017-01,WY,Gold,Standard Gold On Exchange Plan,Gold,1,PPO,2000.0,0.25,8200.0,0.7803779227020161
+16842FL0120096-01,FL,Platinum,Standard Platinum On Exchange Plan,Platinum,1,EPO,0.0,0.0,5200.0,0.880320868

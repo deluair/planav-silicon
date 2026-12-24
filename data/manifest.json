@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:28:37Z",
+  "sources": {
+    "meps": {
+      "name": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
+      "url": "https://meps.ahrq.gov/mepsweb/data_files/pufs/h256/h256dta.zip",
+      "n_persons_raw": 19140,
+      "n_persons_positive_weight": 18683,
+      "weighted_us_population": 339797629.6,
+      "weighted_mean_totexp_usd": 8346.5249,
+      "n_positive_family_income": 18085
+    },
+    "cms": {
+      "name": "CMS Health Insurance Exchange Plan Attributes PUF (PY2026)",
+      "url": "https://download.cms.gov/marketplace-puf/2026/plan-attributes-puf.zip",
+      "n_plans_total": 6772,
+      "n_plans_standard_on_exchange": 3202,
+      "n_plans_csr_silver": 3570,
+      "n_benchmark_tier_plans": 8
+    }
+  },
+  "files": {
+    "data/raw/h256dta.zip": {
+      "bytes": 5793875,
+      "sha256": "81a14caebc57fe3eb71b0e47bea7c113091d756e09c4c1b95c74e309da78aca5"
+    },
+    "data/raw/plan-attributes-puf.zip": {
+      "bytes": 1001032,
+      "sha256": "954e697885efcb709aed0be1de14075afe11704bf3447372960d08c879950af2"
+    },
+    "data/meps_hc256_2024.csv": {
+      "bytes": 1399274,
+      "sha256": "f20ef15502667cb5f0e1d4e843e83ec9f15b871b3513d551aa43d39cfe9f3999"
+    },
+    "data/cms_py2026_plans.csv": {
+      "bytes": 722922,
+      "sha256": "fca3c7ed0be48aa258b0bae8eefb7fca2a14aecf5d5f3ca95b4168e3d5849e75"
+    },
+    "data/cms_py2026_benchmark_plans.csv": {
+      "bytes": 972,
+      "sha256": "081837db2b7aee91582d06f13e951e4140e4a4c72b8e08e8b4d139ae90c7d617"
+    }
+  }
+}

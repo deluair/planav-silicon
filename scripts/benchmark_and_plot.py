@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""Interleaved multi-rep benchmark harness, parity receipt generator, and dark-mode chart renderer.
+
+Generates:
+  - `data/benchmark_results.json` (pinned LF receipt with binary SHA-256s, live CNTFRQ_EL0,
+    interleaved multi-rep timings, empirical MEPS 2024 + CMS PY2026 results, and parity metrics)
+  - `assets/planav_benchmark.png` (3-panel publication-grade dark-mode figure rendered strictly
+    from `data/benchmark_results.json`)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime
+
+import matplotlib
+import numpy as np
+import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from silicon.oracle import (  # noqa: E402
+    DEFAULT_GAMMAS,
+    DEFAULT_STOPLOSS_A,
+    DEFAULT_STOPLOSS_U,
+    STOPLOSS_LABELS,
+    pack_input_bin,
+    read_output_bin,
+    run_python_oracle,
+)
+
+BIN_ARM64 = ROOT / "dist" / "planav_arm64"
+BIN_NEON_C = ROOT / "build" / "planav_c_simd"
+BIN_SCALAR_C = ROOT / "build" / "planav_c"
+
+
+def _sha256(p: pathlib.Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _cmd_out(cmd: list[str]) -> str:
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def _run_native(exe: pathlib.Path, inp: pathlib.Path, outp: pathlib.Path) -> dict:
+    subprocess.run([str(exe), str(inp), str(outp)], capture_output=True, text=True, check=True)
+    return read_output_bin(outp)
+
+
+def run_benchmarks_and_plot(reps: int = 3) -> dict:
+    meps = pd.read_csv(ROOT / "data" / "meps_hc256_2024.csv")
+    all_plans = pd.read_csv(ROOT / "data" / "cms_py2026_plans.csv")
+    bench_plans = pd.read_csv(ROOT / "data" / "cms_py2026_benchmark_plans.csv")
+
+    x = meps["TOTEXP24"].to_numpy(dtype=np.float64)
+    w = meps["PERWT24F"].to_numpy(dtype=np.float64)
+    inc = meps["FAMINC24"].to_numpy(dtype=np.float64)
+
+    D_all = all_plans["deductible"].to_numpy(dtype=np.float64)
+    c_all = all_plans["coinsurance"].to_numpy(dtype=np.float64)
+    M_all = all_plans["moop"].to_numpy(dtype=np.float64)
+
+    D_b = bench_plans["deductible"].to_numpy(dtype=np.float64)
+    c_b = bench_plans["coinsurance"].to_numpy(dtype=np.float64)
+    M_b = bench_plans["moop"].to_numpy(dtype=np.float64)
+
+    native_bins = [
+        ("arm64", BIN_ARM64),
+        ("neon_c", BIN_NEON_C),
+        ("scalar_c", BIN_SCALAR_C),
+    ]
+
+    with tempfile.TemporaryDirectory() as td_str:
+        td = pathlib.Path(td_str)
+        inp_full = pack_input_bin(td / "full.bin", x, w, inc, D_all, c_all, M_all, B=0, seed=20261224)
+        inp_boot = pack_input_bin(td / "boot.bin", x, w, inc, D_b, c_b, M_b, B=1000, seed=20261224)
+
+        # ---- Warmup (1 round per workload, excluded from timing) ----
+        print("Warming up engines...")
+        for name, exe in native_bins:
+            _run_native(exe, inp_boot, td / f"warm_b_{name}.bin")
+        run_python_oracle(x, w, inc, D_b, c_b, M_b, B=100, seed=20261224)
+
+        # ---- Workload A: Full CMS PY2026 Catalog (P=6,772 x N=18,683, B=0) ----
+        print(f"Benchmarking Workload A (Full PY2026 Catalog P={len(all_plans):,} x N={len(x):,}, reps={reps})...")
+        full_times: dict[str, list[float]] = {k: [] for k in ("arm64", "neon_c", "scalar_c", "python")}
+        full_cntfrq: dict[str, int] = {}
+        full_last: dict[str, dict] = {}
+
+        for r in range(reps):
+            for name, exe in native_bins:
+                res = _run_native(exe, inp_full, td / f"full_{name}_{r}.bin")
+                full_times[name].append(res["elapsed_ms"])
+                full_cntfrq[name] = int(res["cntfrq_hz"])
+                full_last[name] = res
+            py_res = run_python_oracle(x, w, inc, D_all, c_all, M_all, B=0, seed=20261224)
+            full_times["python"].append(py_res["elapsed_ms"])
+            full_last["python"] = py_res
+            print(
+                f"  round {r+1}/{reps}: arm64={full_times['arm64'][-1]:.2f} ms, "
+                f"neon_c={full_times['neon_c'][-1]:.2f} ms, "
+                f"scalar_c={full_times['scalar_c'][-1]:.2f} ms, "
+                f"python={full_times['python'][-1]:.2f} ms"
+            )
+
+        # ---- Workload B: 8 Tier/CSR Plans x N=18,683 x B=1,000 Bootstrap ----
+        print(f"Benchmarking Workload B (8 Tier/CSR Plans x B=1,000 Bootstrap, reps={reps})...")
+        boot_times: dict[str, list[float]] = {k: [] for k in ("arm64", "neon_c", "scalar_c", "python")}
+        boot_cntfrq: dict[str, int] = {}
+        boot_last: dict[str, dict] = {}
+
+        for r in range(reps):
+            for name, exe in native_bins:
+                res = _run_native(exe, inp_boot, td / f"boot_{name}_{r}.bin")
+                boot_times[name].append(res["elapsed_ms"])
+                boot_cntfrq[name] = int(res["cntfrq_hz"])
+                boot_last[name] = res
+            py_res = run_python_oracle(x, w, inc, D_b, c_b, M_b, B=1000, seed=20261224)
+            boot_times["python"].append(py_res["elapsed_ms"])
+            boot_last["python"] = py_res
+            print(
+                f"  round {r+1}/{reps}: arm64={boot_times['arm64'][-1]:.2f} ms, "
+                f"neon_c={boot_times['neon_c'][-1]:.2f} ms, "
+                f"scalar_c={boot_times['scalar_c'][-1]:.2f} ms, "
+                f"python={boot_times['python'][-1]:.2f} ms"
+            )
+
+    # ---- Parity Receipts ----
+    def _diff_stats(a_arr: np.ndarray, b_arr: np.ndarray) -> dict:
+        abs_d = np.abs(a_arr - b_arr)
+        rel_d = abs_d / np.maximum(np.abs(b_arr), 1.0)
+        max_abs = float(np.max(abs_d))
+        max_rel = float(np.max(rel_d))
+        pclass = "A" if max_rel < 1e-12 else ("B" if max_rel < 1e-9 else "C")
+        return {"max_abs": max_abs, "max_rel": max_rel, "parity_class": pclass}
+
+    parity = {
+        "full_catalog_6772": {
+            "arm64_vs_neon_c": _diff_stats(full_last["arm64"]["points_raw"], full_last["neon_c"]["points_raw"]),
+            "arm64_vs_scalar_c": _diff_stats(full_last["arm64"]["points_raw"], full_last["scalar_c"]["points_raw"]),
+            "arm64_vs_python": _diff_stats(full_last["arm64"]["points_raw"], full_last["python"]["points_raw"]),
+        },
+        "bootstrap_b1000_points": {
+            "arm64_vs_neon_c": _diff_stats(boot_last["arm64"]["points_raw"], boot_last["neon_c"]["points_raw"]),
+            "arm64_vs_scalar_c": _diff_stats(boot_last["arm64"]["points_raw"], boot_last["scalar_c"]["points_raw"]),
+            "arm64_vs_python": _diff_stats(boot_last["arm64"]["points_raw"], boot_last["python"]["points_raw"]),
+        },
+        "bootstrap_b1000_ci": {
+            "arm64_vs_neon_c": _diff_stats(boot_last["arm64"]["boot_raw"], boot_last["neon_c"]["boot_raw"]),
+            "arm64_vs_scalar_c": _diff_stats(boot_last["arm64"]["boot_raw"], boot_last["scalar_c"]["boot_raw"]),
+            "arm64_vs_python": _diff_stats(boot_last["arm64"]["boot_raw"], boot_last["python"]["boot_raw"]),
+        },
+    }
+
+    # ---- Empirical Results: 8 Representative Plans (with B=1,000 Bootstrap CIs) ----
+    arm_b = boot_last["arm64"]
+    bt = arm_b["boot_raw"]  # (P, 3*(2+G))
+    rep_plans_summary = []
+    for p, row in bench_plans.iterrows():
+        rep_plans_summary.append(
+            {
+                "tier": str(row["tier"]),
+                "plan_id": str(row["PlanId"]),
+                "state": str(row["StateCode"]),
+                "plan_type": str(row["PlanType"]),
+                "deductible": float(row["deductible"]),
+                "coinsurance": float(row["coinsurance"]),
+                "moop": float(row["moop"]),
+                "cms_av": float(row["cms_av"]),
+                "meps_av": float(arm_b["av"][p]),
+                "meps_av_se": float(bt[p, 0]),
+                "meps_av_ci_lo": float(bt[p, 1]),
+                "meps_av_ci_hi": float(bt[p, 2]),
+                "mean_oop": float(arm_b["mean_oop"][p]),
+                "mean_oop_se": float(bt[p, 3]),
+                "mean_oop_ci_lo": float(bt[p, 4]),
+                "mean_oop_ci_hi": float(bt[p, 5]),
+                "p90": float(arm_b["p90"][p]),
+                "p95": float(arm_b["p95"][p]),
+                "p99": float(arm_b["p99"][p]),
+                "es95": float(arm_b["es95"][p]),
+                "catastrophic_rate": float(arm_b["catastrophic"][p]),
+                "stoploss": [float(v) for v in arm_b["stoploss"][p]],
+                "cara": [float(v) for v in arm_b["cara"][p]],
+                "cara_se": [float(bt[p, 6 + 3 * g]) for g in range(4)],
+                "cara_ci_lo": [float(bt[p, 6 + 3 * g + 1]) for g in range(4)],
+                "cara_ci_hi": [float(bt[p, 6 + 3 * g + 2]) for g in range(4)],
+            }
+        )
+
+    # ---- Full 6,772-Plan Tier Aggregation (External CMS AV Comparison) ----
+    arm_f = full_last["arm64"]
+    all_plans = all_plans.assign(
+        meps_av=arm_f["av"],
+        mean_oop=arm_f["mean_oop"],
+        es95=arm_f["es95"],
+        catastrophic=arm_f["catastrophic"],
+        sl_50k=arm_f["stoploss"][:, 0],
+        cara_5e4=arm_f["cara"][:, 2],
+    )
+    tier_order = [
+        "Bronze",
+        "Expanded Bronze",
+        "Silver",
+        "Silver CSR-73",
+        "Silver CSR-87",
+        "Silver CSR-94",
+        "Gold",
+        "Platinum",
+    ]
+    cms_stat_bands = {
+        "Bronze": "56%–62% (target 60%)",
+        "Expanded Bronze": "56%–65% (target 60%–65%)",
+        "Silver": "66%–72% (target 70%)",
+        "Silver CSR-73": "72%–74% (target 73%)",
+        "Silver CSR-87": "86%–88% (target 87%)",
+        "Silver CSR-94": "93%–95% (target 94%)",
+        "Gold": "76%–82% (target 80%)",
+        "Platinum": "86%–92% (target 90%)",
+    }
+    tier_catalog_summary = []
+    for tname in tier_order:
+        g = all_plans[all_plans["tier"] == tname]
+        tier_catalog_summary.append(
+            {
+                "tier": tname,
+                "n_plans": int(len(g)),
+                "cms_statutory_band": cms_stat_bands[tname],
+                "cms_av_mean": float(g["cms_av"].mean()),
+                "cms_av_median": float(g["cms_av"].median()),
+                "meps_av_mean": float(g["meps_av"].mean()),
+                "meps_av_median": float(g["meps_av"].median()),
+                "mean_deductible": float(g["deductible"].mean()),
+                "mean_coinsurance": float(g["coinsurance"].mean()),
+                "mean_moop": float(g["moop"].mean()),
+                "mean_oop_usd": float(g["mean_oop"].mean()),
+                "mean_catastrophic_rate": float(g["catastrophic"].mean()),
+                "mean_sl_50k_usd": float(g["sl_50k"].mean()),
+                "mean_cara_5e4_usd": float(g["cara_5e4"].mean()),
+            }
+        )
+
+    # ---- Binary Metadata & Disassembly Metrics ----
+    otool_out = _cmd_out(["otool", "-tvj", str(BIN_ARM64)])
+    inst_lines = [ln for ln in otool_out.splitlines() if ln.startswith("00000001")]
+    neon_2d_count = sum(1 for ln in inst_lines if ".2d" in ln)
+
+    def _med(xs: list[float]) -> float:
+        return float(statistics.median(xs))
+
+    full_med = {k: _med(v) for k, v in full_times.items()}
+    boot_med = {k: _med(v) for k, v in boot_times.items()}
+    total_pairs_full = len(x) * len(all_plans)
+
+    results = {
+        "schema_version": 1,
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "environment": {
+            "cpu_brand": _cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]),
+            "os": f"macOS {platform.mac_ver()[0]} ({platform.machine()})",
+            "clang_version": _cmd_out(["clang", "--version"]).splitlines()[0],
+            "python_version": platform.python_version(),
+            "numpy_version": np.__version__,
+        },
+        "binary_receipts": {
+            "arm64": {
+                "path": "dist/planav_arm64",
+                "bytes": BIN_ARM64.stat().st_size,
+                "instruction_count": len(inst_lines),
+                "neon_2d_count": neon_2d_count,
+                "sha256": _sha256(BIN_ARM64),
+                "cntfrq_hz": full_cntfrq["arm64"],
+            },
+            "neon_c": {
+                "path": "build/planav_c_simd",
+                "bytes": BIN_NEON_C.stat().st_size,
+                "sha256": _sha256(BIN_NEON_C),
+                "cntfrq_hz": full_cntfrq["neon_c"],
+            },
+            "scalar_c": {
+                "path": "build/planav_c",
+                "bytes": BIN_SCALAR_C.stat().st_size,
+                "sha256": _sha256(BIN_SCALAR_C),
+                "cntfrq_hz": full_cntfrq["scalar_c"],
+            },
+        },
+        "parameters": {
+            "n_households_meps_2024": int(len(x)),
+            "weighted_us_pop_millions": round(float(w.sum() / 1e6), 2),
+            "weighted_mean_totexp_usd": round(float(np.dot(w, x) / w.sum()), 2),
+            "n_plans_full_catalog": int(len(all_plans)),
+            "n_plans_standard": int((all_plans["is_standard"] == 1).sum()),
+            "n_plans_csr_silver": int((all_plans["is_standard"] == 0).sum()),
+            "n_plans_bootstrap_suite": int(len(bench_plans)),
+            "bootstrap_reps": 1000,
+            "bootstrap_seed": 20261224,
+            "stoploss_layers": [
+                {"label": lbl, "attach_usd": float(av), "limit_usd": float(uv)}
+                for lbl, av, uv in zip(STOPLOSS_LABELS, DEFAULT_STOPLOSS_A, DEFAULT_STOPLOSS_U)
+            ],
+            "cara_gammas": [float(g) for g in DEFAULT_GAMMAS],
+        },
+        "benchmarks": {
+            "interleaved_reps": reps,
+            "full_catalog_6772": {
+                "n_evaluations": total_pairs_full,
+                "times_ms": full_times,
+                "median_ms": full_med,
+                "throughput_mevals_per_sec": {
+                    k: round((total_pairs_full / 1e6) / (m / 1000.0), 2) for k, m in full_med.items()
+                },
+                "speedup_arm64_vs": {
+                    k: round(full_med[k] / full_med["arm64"], 3) for k in ("neon_c", "scalar_c", "python")
+                },
+            },
+            "bootstrap_b1000_8plans": {
+                "times_ms": boot_times,
+                "median_ms": boot_med,
+                "throughput_boot_reps_per_sec": {
+                    k: round(1000.0 / (m / 1000.0), 1) for k, m in boot_med.items()
+                },
+                "speedup_arm64_vs": {
+                    k: round(boot_med[k] / boot_med["arm64"], 3) for k in ("neon_c", "scalar_c", "python")
+                },
+            },
+        },
+        "parity": parity,
+        "tier_catalog_summary": tier_catalog_summary,
+        "representative_plans_b1000": rep_plans_summary,
+    }
+
+    out_json = ROOT / "data" / "benchmark_results.json"
+    out_json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {out_json.relative_to(ROOT)} ({out_json.stat().st_size:,} B)")
+
+    render_chart(results, all_plans, ROOT / "assets" / "planav_benchmark.png")
+    return results
+
+
+def render_chart(results: dict, all_plans: pd.DataFrame, out_png: pathlib.Path) -> None:
+    """Render 3-panel publication-grade dark-mode figure strictly from benchmark_results.json."""
+    plt.rcParams.update(
+        {
+            "figure.facecolor": "#0B0F17",
+            "axes.facecolor": "#111827",
+            "axes.edgecolor": "#334155",
+            "axes.labelcolor": "#E2E8F0",
+            "xtick.color": "#CBD5E1",
+            "ytick.color": "#CBD5E1",
+            "text.color": "#F8FAFC",
+            "grid.color": "#1E293B",
+            "grid.linestyle": "--",
+            "grid.linewidth": 0.7,
+            "font.family": "DejaVu Sans",
+        }
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(18.5, 6.2), dpi=240)
+    fig.subplots_adjust(left=0.048, right=0.985, top=0.84, bottom=0.15, wspace=0.26)
+
+    cpu = results["environment"]["cpu_brand"]
+    arm_kb = results["binary_receipts"]["arm64"]["bytes"] / 1024.0
+    neon_cnt = results["binary_receipts"]["arm64"]["neon_2d_count"]
+    fig.suptitle(
+        f"planav-silicon  |  MEPS 2024 (N=18,683) × CMS PY2026 Exchange (P=6,772 Plans) on {cpu}",
+        fontsize=14.5,
+        fontweight="bold",
+        color="#F8FAFC",
+        y=0.955,
+    )
+    p8_rel = results["parity"]["bootstrap_b1000_points"]["arm64_vs_python"]["max_rel"]
+    pfull_rel = results["parity"]["full_catalog_6772"]["arm64_vs_python"]["max_rel"]
+    fig.text(
+        0.5,
+        0.902,
+        f"Raw ARM64+NEON Mach-O ({arm_kb:.1f} KiB, {neon_cnt} NEON .2d opcodes, 0 libc/libm)  •  "
+        f"SciPy Parity: {p8_rel:.1e} (8-Tier) / {pfull_rel:.1e} (6,772-Plan)  •  Compute-Only CNTVCT_EL0",
+        ha="center",
+        fontsize=9.8,
+        color="#94A3B8",
+    )
+
+    # ---------------- Panel A: CMS Official AV vs MEPS-2024 Re-Adjudicated AV (all 6,772 plans) ----------------
+    ax = axes[0]
+    tier_colors = {
+        "Bronze": "#D97706",
+        "Expanded Bronze": "#F59E0B",
+        "Silver": "#94A3B8",
+        "Silver CSR-73": "#60A5FA",
+        "Silver CSR-87": "#38BDF8",
+        "Silver CSR-94": "#22D3EE",
+        "Gold": "#FACC15",
+        "Platinum": "#A78BFA",
+    }
+    ax.plot([0.48, 1.02], [0.48, 1.02], color="#475569", lw=1.2, ls=":", zorder=1, label="45° identity")
+    for tname, col in tier_colors.items():
+        g = all_plans[all_plans["tier"] == tname]
+        ax.scatter(
+            g["cms_av"] * 100.0,
+            g["meps_av"] * 100.0,
+            s=11,
+            alpha=0.58,
+            color=col,
+            edgecolors="none",
+            label=f"{tname} ({len(g):,})",
+            zorder=3,
+        )
+    ax.set_xlim(54, 100)
+    ax.set_ylim(48, 102)
+    ax.set_xlabel("CMS PY2026 Official AV Calculator (%)", fontsize=10.5, fontweight="bold")
+    ax.set_ylabel("MEPS 2024 Stylized (D, c, M) AV (%)", fontsize=10.5, fontweight="bold")
+    ax.set_title("A. Full PY2026 Market AV (6,772 Plans)", fontsize=11.5, fontweight="bold", pad=10)
+    ax.grid(True, alpha=0.6)
+    ax.legend(
+        loc="lower right",
+        fontsize=7.3,
+        frameon=True,
+        facecolor="#0F172A",
+        edgecolor="#334155",
+        ncol=1,
+        markerscale=1.4,
+    )
+
+    # ---------------- Panel B: Mean OOP + CARA Risk Premium (gamma=5e-4) with B=1,000 95% CIs ----------------
+    ax = axes[1]
+    reps = results["representative_plans_b1000"]
+    short_labels = ["Bronze", "Exp.\nBronze", "Silver", "CSR-73", "CSR-87", "CSR-94", "Gold", "Platinum"]
+    idx = np.arange(len(reps))
+    mean_oop = np.array([r["mean_oop"] for r in reps])
+    oop_lo = np.array([r["mean_oop"] - r["mean_oop_ci_lo"] for r in reps])
+    oop_hi = np.array([r["mean_oop_ci_hi"] - r["mean_oop"] for r in reps])
+    cara_5e4 = np.array([r["cara"][2] for r in reps])
+    cara_lo = np.array([r["cara"][2] - r["cara_ci_lo"][2] for r in reps])
+    cara_hi = np.array([r["cara_ci_hi"][2] - r["cara"][2] for r in reps])
+
+    w_bar = 0.38
+    ax.bar(
+        idx - w_bar / 2,
+        mean_oop,
+        width=w_bar,
+        color="#38BDF8",
+        alpha=0.92,
+        label="Mean OOP ($)",
+        yerr=[oop_lo, oop_hi],
+        ecolor="#E0F2FE",
+        capsize=2.5,
+        error_kw={"lw": 1.0},
+    )
+    ax.bar(
+        idx + w_bar / 2,
+        cara_5e4,
+        width=w_bar,
+        color="#F472B6",
+        alpha=0.92,
+        label="CARA Risk Premium (γ=5e-4)",
+        yerr=[cara_lo, cara_hi],
+        ecolor="#FCE7F3",
+        capsize=2.5,
+        error_kw={"lw": 1.0},
+    )
+    ax.set_xticks(idx)
+    ax.set_xticklabels(short_labels, fontsize=8.4)
+    ax.set_ylabel("Annual USD per Enrollee (B=1,000 95% CI)", fontsize=10.2, fontweight="bold")
+    ax.set_title("B. Household OOP & CARA Risk by Tier", fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_ylim(0, max(mean_oop.max(), cara_5e4.max()) * 1.18)
+    ax.grid(True, axis="y", alpha=0.6)
+    ax.legend(loc="upper right", fontsize=8.5, frameon=True, facecolor="#0F172A", edgecolor="#334155")
+
+    # ---------------- Panel C: Interleaved Benchmarks (Full Catalog vs B=1,000 Bootstrap) ----------------
+    ax = axes[2]
+    b_full = results["benchmarks"]["full_catalog_6772"]
+    b_boot = results["benchmarks"]["bootstrap_b1000_8plans"]
+
+    engines = ["arm64", "neon_c", "scalar_c", "python"]
+    eng_labels = [f"Raw ARM64\n({arm_kb:.1f} KiB)", "NEON-C\n(-O3 SIMD)", "Scalar-C\n(-fno-vec)", "Python\nNumPy/SciPy"]
+    eng_colors = ["#10B981", "#38BDF8", "#F59E0B", "#94A3B8"]
+
+    # Show two side-by-side groups on log-scale latency (ms): Full 6,772-Plan Sweep & B=1,000 Bootstrap
+    x_pos = np.array([0.0, 1.35])
+    bar_w = 0.22
+    offsets = np.array([-1.5, -0.5, 0.5, 1.5]) * bar_w
+
+    for e_idx, (ekey, elbl, ecol) in enumerate(zip(engines, eng_labels, eng_colors)):
+        vals = [b_full["median_ms"][ekey], b_boot["median_ms"][ekey]]
+        bars = ax.bar(x_pos + offsets[e_idx], vals, width=bar_w * 0.90, color=ecol, alpha=0.92, label=elbl)
+        for bi, bar in enumerate(bars):
+            h = bar.get_height()
+            txt = f"{h:.0f}ms" if h >= 100 else f"{h:.1f}ms"
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                h * 1.12,
+                txt,
+                ha="center",
+                va="bottom",
+                fontsize=7.4,
+                fontweight="bold" if ekey == "arm64" else "normal",
+                color="#F8FAFC" if ekey == "arm64" else "#CBD5E1",
+            )
+
+    ax.set_yscale("log")
+    max_ms = max(b_full["median_ms"].values())
+    ax.set_ylim(20, max_ms * 3.0)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(
+        [
+            f"Full PY2026 Sweep\n(6,772 plans × 18,683)\nARM64: {b_full['speedup_arm64_vs']['python']:.1f}× vs Py",
+            f"B=1,000 Bootstrap\n(8 tiers × 18,683)\nARM64: {b_boot['speedup_arm64_vs']['scalar_c']:.1f}× vs Sc-C",
+        ],
+        fontsize=8.6,
+    )
+    ax.set_ylabel("Compute Time — Median ms (Log Scale, Lower is Better)", fontsize=9.8, fontweight="bold")
+    ax.set_title("C. Interleaved Compute Latency (reps=3)", fontsize=11.5, fontweight="bold", pad=10)
+    ax.grid(True, axis="y", alpha=0.6)
+    ax.legend(
+        loc="upper right",
+        fontsize=7.6,
+        frameon=True,
+        facecolor="#0F172A",
+        edgecolor="#334155",
+        ncol=2,
+    )
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=240, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"Wrote {out_png.relative_to(ROOT)} ({out_png.stat().st_size:,} B)")
+
+
+if __name__ == "__main__":
+    run_benchmarks_and_plot(reps=3)
