@@ -20,7 +20,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import UTC, datetime
 
 import matplotlib
@@ -63,7 +62,7 @@ def _run_native(exe: pathlib.Path, inp: pathlib.Path, outp: pathlib.Path) -> dic
     return read_output_bin(outp)
 
 
-def run_benchmarks_and_plot(reps: int = 5, boot_reps: int = 10_000) -> dict:
+def run_benchmarks_and_plot(reps: int = 7, boot_reps: int = 10_000) -> dict:
     manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
     meps = pd.read_csv(ROOT / "data" / "meps_hc256_2024.csv")
     all_plans = pd.read_csv(ROOT / "data" / "cms_py2026_plans.csv")
@@ -107,15 +106,16 @@ def run_benchmarks_and_plot(reps: int = 5, boot_reps: int = 10_000) -> dict:
         run_python_oracle(x, w, inc, D_b, c_b, M_b, B=boot_reps, seed=20261224, stratum=varstr, psu=varpsu)
 
         # ---- Workload A: Complete-Field PY2026 Catalog (P=6,772 x N=18,683, B=0) ----
+        # Alternate ARM64/NEON-C order per round with zero mid-loop sleep to avoid Apple Silicon
+        # post-idle DVFS/E-core ramp-up bias on the first subprocess after a sleep boundary.
         print(f"Benchmarking Workload A (P={len(all_plans):,} complete-field plans x N={len(x):,}, reps={reps})...")
         full_times: dict[str, list[float]] = {k: [] for k in ("arm64", "neon_c", "scalar_c", "python")}
         full_cntfrq: dict[str, int] = {}
         full_last: dict[str, dict] = {}
 
         for r in range(reps):
-            if r > 0:
-                time.sleep(1.5)
-            for name, exe in native_bins:
+            round_bins = native_bins if (r % 2 == 0) else [native_bins[1], native_bins[0], native_bins[2]]
+            for name, exe in round_bins:
                 res = _run_native(exe, inp_full, td / f"full_{name}_{r}.bin")
                 full_times[name].append(res["elapsed_ms"])
                 full_cntfrq[name] = int(res["cntfrq_hz"])
@@ -138,10 +138,11 @@ def run_benchmarks_and_plot(reps: int = 5, boot_reps: int = 10_000) -> dict:
         boot_cntfrq: dict[str, int] = {}
         boot_last: dict[str, dict] = {}
 
+        for name, exe in native_bins:
+            _run_native(exe, inp_boot, td / f"warm2_b_{name}.bin")
         for r in range(reps):
-            if r > 0:
-                time.sleep(1.5)
-            for name, exe in native_bins:
+            round_bins = native_bins if (r % 2 == 0) else [native_bins[1], native_bins[0], native_bins[2]]
+            for name, exe in round_bins:
                 res = _run_native(exe, inp_boot, td / f"boot_{name}_{r}.bin")
                 boot_times[name].append(res["elapsed_ms"])
                 boot_cntfrq[name] = int(res["cntfrq_hz"])
@@ -663,4 +664,4 @@ def render_chart(results: dict, all_plans: pd.DataFrame, out_png: pathlib.Path) 
 
 
 if __name__ == "__main__":
-    run_benchmarks_and_plot(reps=5, boot_reps=10_000)
+    run_benchmarks_and_plot(reps=7, boot_reps=10_000)

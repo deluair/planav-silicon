@@ -1,32 +1,32 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-24T15:10:39Z",
+  "generated_utc": "2026-12-25T14:05:20Z",
   "environment": {
-    "cpu_brand": "Apple M5",
+    "cpu_brand": "Apple M5 Max",
     "os": "macOS 27.3.1 (arm64)",
-    "clang_version": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
-    "python_version": "3.14.11",
+    "clang_version": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python_version": "3.13.18",
     "numpy_version": "2.5.5"
   },
   "binary_receipts": {
     "arm64": {
       "path": "dist/planav_arm64",
       "bytes": 16633,
-      "instruction_count": 2340,
-      "neon_2d_count": 204,
-      "sha256": "c6fb07686bc080793c7f8ac4bb90ce838b234262dc75a78a895762265433143a",
+      "instruction_count": 2356,
+      "neon_2d_count": 264,
+      "sha256": "475bdc066fbecb1b2f4d6435f6e39da28a88018fb5fc7e44e281436d559689dd",
       "cntfrq_hz": 24000000
     },
     "neon_c": {
       "path": "build/planav_c_simd",
-      "bytes": 34224,
-      "sha256": "0c4a8e09bb7f250721a32c43b56fe85111befb141196617c09ec9cc60747d275",
+      "bytes": 34400,
+      "sha256": "4248769ab6dacb6449355051301c4244b8f009abc8db949d16a1bfde87d12794",
       "cntfrq_hz": 1000000000
     },
     "scalar_c": {
       "path": "build/planav_c",
       "bytes": 34248,
-      "sha256": "ee4494bdc03bcbbbbcd71d69284e619d0aa023729b8828f89cdd73e4d736bfbc",
+      "sha256": "77862e4f185b6e9d361508b78fc3fab6230a374f7f8b913ad149d80568e5b119",
       "cntfrq_hz": 1000000000
     }
   },
@@ -80,106 +80,122 @@
     ]
   },
   "benchmarks": {
-    "interleaved_reps": 5,
+    "interleaved_reps": 7,
     "warmup": "1 full pass of BOTH Workload A (6,772 plans) and Workload B (B=10,000 Rao-Wu) per engine",
     "timer_boundary_note": "Native engines time compute-only via CNTVCT_EL0 after mmap/validation/workspace allocation; Python oracle times full run_python_oracle() call including NumPy workspace allocations.",
     "full_catalog_6772": {
       "n_evaluations": 126521276,
       "times_ms": {
         "arm64": [
-          856.932833,
-          716.644,
-          614.742791,
-          589.784708,
-          1789.347916
+          502.26225,
+          571.138583,
+          476.722166,
+          501.969083,
+          498.157166,
+          477.136041,
+          475.090666
         ],
         "neon_c": [
-          735.786976,
-          720.31023,
-          635.151771,
-          692.944254,
-          879.145933
+          501.61139,
+          519.331626,
+          477.451844,
+          502.450324,
+          500.573001,
+          477.956434,
+          477.624031
         ],
         "scalar_c": [
-          2214.718972,
-          1833.237893,
-          1562.652546,
-          1452.803516,
-          1731.823958
+          1226.698195,
+          1359.702069,
+          1190.956862,
+          1247.806484,
+          1247.601945,
+          1208.122508,
+          1190.248124
         ],
         "python": [
-          7041.125833,
-          6149.825542,
-          5457.034792,
-          8610.376708,
-          5404.993292
+          4175.188833,
+          4453.678417,
+          4018.318667,
+          4009.893167,
+          4010.527958,
+          3970.886625,
+          3984.344458
         ]
       },
       "median_ms": {
-        "arm64": 716.644,
-        "neon_c": 720.31023,
-        "scalar_c": 1731.823958,
-        "python": 6149.825542
+        "arm64": 498.157166,
+        "neon_c": 500.573001,
+        "scalar_c": 1226.698195,
+        "python": 4010.527958
       },
       "throughput_mevals_per_sec": {
-        "arm64": 176.55,
-        "neon_c": 175.65,
-        "scalar_c": 73.06,
-        "python": 20.57
+        "arm64": 253.98,
+        "neon_c": 252.75,
+        "scalar_c": 103.14,
+        "python": 31.55
       },
       "speedup_arm64_vs": {
         "neon_c": 1.005,
-        "scalar_c": 2.417,
-        "python": 8.581
+        "scalar_c": 2.462,
+        "python": 8.051
       }
     },
     "bootstrap_b10000_8plans": {
       "times_ms": {
         "arm64": [
-          26.899541,
-          22.396958,
-          23.55025,
-          25.590208,
-          21.722375
+          19.394291,
+          19.432791,
+          19.50225,
+          19.829041,
+          19.463291,
+          19.458416,
+          19.422458
         ],
         "neon_c": [
-          26.203041,
-          21.314829,
-          22.978987,
-          25.19146,
-          21.565469
+          18.679091,
+          18.993018,
+          18.748018,
+          18.761852,
+          18.830596,
+          18.763268,
+          18.651325
         ],
         "scalar_c": [
-          33.601645,
-          27.865549,
-          30.122224,
-          33.230059,
-          41.72057
+          25.621182,
+          25.710693,
+          25.559504,
+          25.575397,
+          25.556421,
+          25.6772,
+          25.575521
         ],
         "python": [
-          58.076,
-          55.872875,
-          58.766083,
-          58.667333,
-          89.298708
+          41.112208,
+          42.027459,
+          41.062417,
+          41.912292,
+          41.149833,
+          42.034833,
+          41.441375
         ]
       },
       "median_ms": {
-        "arm64": 23.55025,
-        "neon_c": 22.978987,
-        "scalar_c": 33.230059,
-        "python": 58.667333
+        "arm64": 19.458416,
+        "neon_c": 18.761852,
+        "scalar_c": 25.575521,
+        "python": 41.441375
       },
       "throughput_boot_reps_per_sec": {
-        "arm64": 424623.9,
-        "neon_c": 435180.2,
-        "scalar_c": 300932.4,
-        "python": 170452.6
+        "arm64": 513916.4,
+        "neon_c": 532996.4,
+        "scalar_c": 390998.9,
+        "python": 241304.7
       },
       "speedup_arm64_vs": {
-        "neon_c": 0.976,
-        "scalar_c": 1.411,
-        "python": 2.491
+        "neon_c": 0.964,
+        "scalar_c": 1.314,
+        "python": 2.13
       }
     }
   },

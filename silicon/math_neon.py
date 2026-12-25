@@ -82,10 +82,11 @@ def emit_exp_2d_inline_hoisted(asm: Arm64Asm) -> None:
     asm.fmls_2d(0, 2, 18)  # v0 = x - k * LN2_HI
     asm.fmls_2d(0, 2, 19)  # v0 = r = x - k * LN2_HI - k * LN2_LO
 
-    # Degree-12 Horner polynomial (zero memory loads)
-    asm.orr_v16b(4, 23, 23)  # v4 = c12
-    cur, nxt = 4, 5
-    for reg_c in (24, 25, 26, 27, 28, 29, 30, 31, 12, 13, 14, 14):  # c11..c1, c0 (c0==c1==1.0)
+    # Degree-12 Horner polynomial (zero memory loads; fuse c12 directly without extra mov)
+    asm.orr_v16b(5, 24, 24)  # v5 = c11
+    asm.fmla_2d(5, 23, 0)    # v5 = c11 + c12 * r
+    cur, nxt = 5, 4
+    for reg_c in (25, 26, 27, 28, 29, 30, 31, 12, 13, 14, 14):  # c10..c1, c0 (c0==c1==1.0)
         asm.orr_v16b(nxt, reg_c, reg_c)
         asm.fmla_2d(nxt, cur, 0)
         cur, nxt = nxt, cur

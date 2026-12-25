@@ -146,25 +146,42 @@ static inline float64x2_t neon_ln_2d(float64x2_t x) {
     return res;
 }
 
-static void sift_xwic(double *x, double *w, double *inc, uint32_t *cid, size_t root, size_t limit) {
-    while (1) {
-        size_t child = 2 * root + 1;
-        if (child >= limit) break;
+static void sift_xwic(
+    double *restrict x, double *restrict w, double *restrict inc, uint32_t *restrict cid,
+    size_t root, size_t limit
+) {
+    size_t child = 2 * root + 1;
+    if (child >= limit) return;
+    double vx = x[root], vw = w[root], vi = inc[root];
+    uint32_t vc = cid[root];
+    do {
+        double best_x = x[child];
         size_t best = child;
-        if (child + 1 < limit && x[child + 1] > x[child]) best = child + 1;
-        if (x[best] > x[root]) {
-            double tx = x[root]; x[root] = x[best]; x[best] = tx;
-            double tw = w[root]; w[root] = w[best]; w[best] = tw;
-            double ti = inc[root]; inc[root] = inc[best]; inc[best] = ti;
-            uint32_t tc = cid[root]; cid[root] = cid[best]; cid[best] = tc;
-            root = best;
-        } else {
-            break;
+        size_t right = child + 1;
+        if (right < limit) {
+            double rx = x[right];
+            if (rx > best_x) {
+                best = right;
+                best_x = rx;
+            }
         }
-    }
+        if (best_x <= vx) break;
+        x[root] = best_x;
+        w[root] = w[best];
+        inc[root] = inc[best];
+        cid[root] = cid[best];
+        root = best;
+        child = 2 * root + 1;
+    } while (child < limit);
+    x[root] = vx;
+    w[root] = vw;
+    inc[root] = vi;
+    cid[root] = vc;
 }
 
-static void heapsort_xwic(double *x, double *w, double *inc, uint32_t *cid, size_t n) {
+static void heapsort_xwic(
+    double *restrict x, double *restrict w, double *restrict inc, uint32_t *restrict cid, size_t n
+) {
     if (n <= 1) return;
     for (size_t i = n / 2; i > 0; --i) sift_xwic(x, w, inc, cid, i - 1, n);
     for (size_t end = n - 1; end > 0; --end) {
@@ -176,28 +193,245 @@ static void heapsort_xwic(double *x, double *w, double *inc, uint32_t *cid, size
     }
 }
 
-static void sift_f64(double *a, size_t root, size_t limit) {
-    while (1) {
-        size_t child = 2 * root + 1;
-        if (child >= limit) break;
+static void sift_f64(double *restrict a, size_t root, size_t limit) {
+    size_t child = 2 * root + 1;
+    if (child >= limit) return;
+    double val = a[root];
+    do {
+        double best_val = a[child];
         size_t best = child;
-        if (child + 1 < limit && a[child + 1] > a[child]) best = child + 1;
-        if (a[best] > a[root]) {
-            double t = a[root]; a[root] = a[best]; a[best] = t;
-            root = best;
-        } else {
-            break;
+        size_t right = child + 1;
+        if (right < limit) {
+            double rv = a[right];
+            if (rv > best_val) {
+                best = right;
+                best_val = rv;
+            }
         }
-    }
+        if (best_val <= val) break;
+        a[root] = best_val;
+        root = best;
+        child = 2 * root + 1;
+    } while (child < limit);
+    a[root] = val;
 }
 
-static void heapsort_f64(double *a, size_t n) {
+static void heapsort_f64(double *restrict a, size_t n) {
     if (n <= 1) return;
     for (size_t i = n / 2; i > 0; --i) sift_f64(a, i - 1, n);
     for (size_t end = n - 1; end > 0; --end) {
         double t = a[0]; a[0] = a[end]; a[end] = t;
         sift_f64(a, 0, end);
     }
+}
+
+static __attribute__((noinline)) void pass1_plan_neon(
+    const double *restrict x_s,
+    const double *restrict w_s,
+    const double *restrict thresh,
+    const double *restrict w_inc,
+    double *restrict oop_buf,
+    double *restrict pay_buf,
+    uint64_t N_pad,
+    double Dp,
+    double cp,
+    double Mp,
+    const double *restrict a4,
+    const double *restrict u4,
+    double *restrict out_pay,
+    double *restrict out_oop,
+    double *restrict out_cat,
+    double *restrict out_sl4
+) {
+    float64x2_t vzero = vdupq_n_f64(0.0);
+    float64x2_t vD = vdupq_n_f64(Dp);
+    float64x2_t vc = vdupq_n_f64(cp);
+    float64x2_t vM = vdupq_n_f64(Mp);
+    float64x2_t va0 = vdupq_n_f64(a4[0]), vu0 = vdupq_n_f64(u4[0]);
+    float64x2_t va1 = vdupq_n_f64(a4[1]), vu1 = vdupq_n_f64(u4[1]);
+    float64x2_t va2 = vdupq_n_f64(a4[2]), vu2 = vdupq_n_f64(u4[2]);
+    float64x2_t va3 = vdupq_n_f64(a4[3]), vu3 = vdupq_n_f64(u4[3]);
+
+    float64x2_t acc_pay = vzero, acc_oop = vzero, acc_cat = vzero;
+    float64x2_t sl0 = vzero, sl1 = vzero, sl2 = vzero, sl3 = vzero;
+
+    for (uint64_t i = 0; i < N_pad; i += 2) {
+        float64x2_t vx = vld1q_f64(x_s + i);
+        float64x2_t vw = vld1q_f64(w_s + i);
+        float64x2_t vth = vld1q_f64(thresh + i);
+        float64x2_t vwi = vld1q_f64(w_inc + i);
+
+        float64x2_t dpart = vminq_f64(vx, vD);
+        float64x2_t exc = vmaxq_f64(vsubq_f64(vx, vD), vzero);
+        float64x2_t voop = vminq_f64(vfmaq_f64(dpart, exc, vc), vM);
+        float64x2_t vpay = vsubq_f64(vx, voop);
+
+        vst1q_f64(oop_buf + i, voop);
+        vst1q_f64(pay_buf + i, vpay);
+
+        acc_pay = vfmaq_f64(acc_pay, vw, vpay);
+        acc_oop = vfmaq_f64(acc_oop, vw, voop);
+
+        uint64x2_t mask = vcgtq_f64(voop, vth);
+        float64x2_t cat_w = vreinterpretq_f64_u64(vandq_u64(mask, vreinterpretq_u64_f64(vwi)));
+        acc_cat = vaddq_f64(acc_cat, cat_w);
+
+        sl0 = vfmaq_f64(sl0, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va0), vzero), vu0));
+        sl1 = vfmaq_f64(sl1, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va1), vzero), vu1));
+        sl2 = vfmaq_f64(sl2, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va2), vzero), vu2));
+        sl3 = vfmaq_f64(sl3, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va3), vzero), vu3));
+    }
+
+    *out_pay = vaddvq_f64(acc_pay);
+    *out_oop = vaddvq_f64(acc_oop);
+    *out_cat = vaddvq_f64(acc_cat);
+    out_sl4[0] = vaddvq_f64(sl0);
+    out_sl4[1] = vaddvq_f64(sl1);
+    out_sl4[2] = vaddvq_f64(sl2);
+    out_sl4[3] = vaddvq_f64(sl3);
+}
+
+static __attribute__((noinline)) double cara_exp_nostore_neon(
+    const double *restrict oop_buf,
+    const double *restrict w_s,
+    uint64_t N_pad,
+    double mp,
+    double gg
+) {
+    float64x2_t vmp = vdupq_n_f64(mp);
+    float64x2_t vgg = vdupq_n_f64(gg);
+    float64x2_t s_acc = vdupq_n_f64(0.0);
+    for (uint64_t i = 0; i < N_pad; i += 2) {
+        float64x2_t voop = vld1q_f64(oop_buf + i);
+        float64x2_t vw = vld1q_f64(w_s + i);
+        float64x2_t ve = neon_exp_2d(vmulq_f64(vsubq_f64(voop, vmp), vgg));
+        s_acc = vfmaq_f64(s_acc, vw, ve);
+    }
+    return vaddvq_f64(s_acc);
+}
+
+static __attribute__((noinline)) double cara_exp_psu_neon(
+    const double *restrict oop_buf,
+    const double *restrict w_s,
+    const uint32_t *restrict cid_s,
+    double *restrict y_eg,
+    uint64_t N_pad,
+    double mp,
+    double gg
+) {
+    float64x2_t vmp = vdupq_n_f64(mp);
+    float64x2_t vgg = vdupq_n_f64(gg);
+    float64x2_t s_acc = vdupq_n_f64(0.0);
+    for (uint64_t i = 0; i < N_pad; i += 2) {
+        float64x2_t voop = vld1q_f64(oop_buf + i);
+        float64x2_t vw = vld1q_f64(w_s + i);
+        float64x2_t ve = neon_exp_2d(vmulq_f64(vsubq_f64(voop, vmp), vgg));
+        s_acc = vfmaq_f64(s_acc, vw, ve);
+        float64x2_t vwe = vmulq_f64(vw, ve);
+        y_eg[cid_s[i]] += vgetq_lane_f64(vwe, 0);
+        y_eg[cid_s[i + 1]] += vgetq_lane_f64(vwe, 1);
+    }
+    return vaddvq_f64(s_acc);
+}
+
+static __attribute__((noinline)) void boot_dot24_neon(
+    const double *restrict f0,
+    const double *restrict f1,
+    const double *restrict f2,
+    const double *restrict f3,
+    const double *restrict yp,
+    const double *restrict yo,
+    const double *restrict ye0,
+    const double *restrict ye1,
+    const double *restrict ye2,
+    const double *restrict ye3,
+    uint64_t C_pad,
+    double *restrict sp,
+    double *restrict so,
+    double (*restrict se)[4]
+) {
+    float64x2_t vzero = vdupq_n_f64(0.0);
+    float64x2_t ap0 = vzero, ap1 = vzero, ap2 = vzero, ap3 = vzero;
+    float64x2_t ao0 = vzero, ao1 = vzero, ao2 = vzero, ao3 = vzero;
+    float64x2_t a00 = vzero, a01 = vzero, a02 = vzero, a03 = vzero;
+    float64x2_t a10 = vzero, a11 = vzero, a12 = vzero, a13 = vzero;
+    float64x2_t a20 = vzero, a21 = vzero, a22 = vzero, a23 = vzero;
+    float64x2_t a30 = vzero, a31 = vzero, a32 = vzero, a33 = vzero;
+
+    for (uint64_t c = 0; c < C_pad; c += 2) {
+        float64x2_t w0 = vld1q_f64(f0 + c);
+        float64x2_t w1 = vld1q_f64(f1 + c);
+        float64x2_t w2 = vld1q_f64(f2 + c);
+        float64x2_t w3 = vld1q_f64(f3 + c);
+
+        float64x2_t v = vld1q_f64(yp + c);
+        ap0 = vfmaq_f64(ap0, w0, v); ap1 = vfmaq_f64(ap1, w1, v);
+        ap2 = vfmaq_f64(ap2, w2, v); ap3 = vfmaq_f64(ap3, w3, v);
+
+        v = vld1q_f64(yo + c);
+        ao0 = vfmaq_f64(ao0, w0, v); ao1 = vfmaq_f64(ao1, w1, v);
+        ao2 = vfmaq_f64(ao2, w2, v); ao3 = vfmaq_f64(ao3, w3, v);
+
+        v = vld1q_f64(ye0 + c);
+        a00 = vfmaq_f64(a00, w0, v); a01 = vfmaq_f64(a01, w1, v);
+        a02 = vfmaq_f64(a02, w2, v); a03 = vfmaq_f64(a03, w3, v);
+
+        v = vld1q_f64(ye1 + c);
+        a10 = vfmaq_f64(a10, w0, v); a11 = vfmaq_f64(a11, w1, v);
+        a12 = vfmaq_f64(a12, w2, v); a13 = vfmaq_f64(a13, w3, v);
+
+        v = vld1q_f64(ye2 + c);
+        a20 = vfmaq_f64(a20, w0, v); a21 = vfmaq_f64(a21, w1, v);
+        a22 = vfmaq_f64(a22, w2, v); a23 = vfmaq_f64(a23, w3, v);
+
+        v = vld1q_f64(ye3 + c);
+        a30 = vfmaq_f64(a30, w0, v); a31 = vfmaq_f64(a31, w1, v);
+        a32 = vfmaq_f64(a32, w2, v); a33 = vfmaq_f64(a33, w3, v);
+    }
+
+    sp[0] = vaddvq_f64(ap0); sp[1] = vaddvq_f64(ap1); sp[2] = vaddvq_f64(ap2); sp[3] = vaddvq_f64(ap3);
+    so[0] = vaddvq_f64(ao0); so[1] = vaddvq_f64(ao1); so[2] = vaddvq_f64(ao2); so[3] = vaddvq_f64(ao3);
+    se[0][0] = vaddvq_f64(a00); se[0][1] = vaddvq_f64(a01); se[0][2] = vaddvq_f64(a02); se[0][3] = vaddvq_f64(a03);
+    se[1][0] = vaddvq_f64(a10); se[1][1] = vaddvq_f64(a11); se[1][2] = vaddvq_f64(a12); se[1][3] = vaddvq_f64(a13);
+    se[2][0] = vaddvq_f64(a20); se[2][1] = vaddvq_f64(a21); se[2][2] = vaddvq_f64(a22); se[2][3] = vaddvq_f64(a23);
+    se[3][0] = vaddvq_f64(a30); se[3][1] = vaddvq_f64(a31); se[3][2] = vaddvq_f64(a32); se[3][3] = vaddvq_f64(a33);
+}
+
+static __attribute__((noinline)) void boot_dot12_neon(
+    const double *restrict f0,
+    const double *restrict f1,
+    const double *restrict f2,
+    const double *restrict f3,
+    const double *restrict ym2,
+    const double *restrict ym3,
+    const double *restrict ym4,
+    uint64_t C_pad,
+    double *restrict sm2,
+    double *restrict sm3,
+    double *restrict sm4
+) {
+    float64x2_t vzero = vdupq_n_f64(0.0);
+    float64x2_t m20 = vzero, m21 = vzero, m22 = vzero, m23 = vzero;
+    float64x2_t m30 = vzero, m31 = vzero, m32 = vzero, m33 = vzero;
+    float64x2_t m40 = vzero, m41 = vzero, m42 = vzero, m43 = vzero;
+    for (uint64_t c = 0; c < C_pad; c += 2) {
+        float64x2_t w0 = vld1q_f64(f0 + c);
+        float64x2_t w1 = vld1q_f64(f1 + c);
+        float64x2_t w2 = vld1q_f64(f2 + c);
+        float64x2_t w3 = vld1q_f64(f3 + c);
+        float64x2_t v = vld1q_f64(ym2 + c);
+        m20 = vfmaq_f64(m20, w0, v); m21 = vfmaq_f64(m21, w1, v);
+        m22 = vfmaq_f64(m22, w2, v); m23 = vfmaq_f64(m23, w3, v);
+        v = vld1q_f64(ym3 + c);
+        m30 = vfmaq_f64(m30, w0, v); m31 = vfmaq_f64(m31, w1, v);
+        m32 = vfmaq_f64(m32, w2, v); m33 = vfmaq_f64(m33, w3, v);
+        v = vld1q_f64(ym4 + c);
+        m40 = vfmaq_f64(m40, w0, v); m41 = vfmaq_f64(m41, w1, v);
+        m42 = vfmaq_f64(m42, w2, v); m43 = vfmaq_f64(m43, w3, v);
+    }
+    sm2[0] = vaddvq_f64(m20); sm2[1] = vaddvq_f64(m21); sm2[2] = vaddvq_f64(m22); sm2[3] = vaddvq_f64(m23);
+    sm3[0] = vaddvq_f64(m30); sm3[1] = vaddvq_f64(m31); sm3[2] = vaddvq_f64(m32); sm3[3] = vaddvq_f64(m33);
+    sm4[0] = vaddvq_f64(m40); sm4[1] = vaddvq_f64(m41); sm4[2] = vaddvq_f64(m42); sm4[3] = vaddvq_f64(m43);
 }
 
 static inline uint64_t splitmix64_next(uint64_t *state) {
@@ -412,10 +646,10 @@ int main(int argc, char **argv) {
     uint64_t smask_tile[P_TILE_MAX];
     float64x2_t vzero = vdupq_n_f64(0.0);
 
-    float64x2_t va[4], vu[4];
+    double a4[4], u4[4];
     for (uint64_t s = 0; s < 4; ++s) {
-        va[s] = (s < S) ? vdupq_n_f64(a_ptr[s]) : vzero;
-        vu[s] = (s < S) ? vdupq_n_f64(u_ptr[s]) : vzero;
+        a4[s] = (s < S) ? a_ptr[s] : 0.0;
+        u4[s] = (s < S) ? u_ptr[s] : 0.0;
     }
 
     for (uint64_t p0 = 0; p0 < P; ) {
@@ -423,43 +657,17 @@ int main(int argc, char **argv) {
 
         for (uint64_t t = 0; t < tile_len; ++t) {
             uint64_t p = p0 + t;
-            float64x2_t vD = vdupq_n_f64(D_ptr[p]);
-            float64x2_t vc = vdupq_n_f64(c_ptr[p]);
-            float64x2_t vM = vdupq_n_f64(M_ptr[p]);
-
-            float64x2_t acc_pay = vzero, acc_oop = vzero, acc_cat = vzero;
-            float64x2_t sl0 = vzero, sl1 = vzero, sl2 = vzero, sl3 = vzero;
-
-            for (uint64_t i = 0; i < N_pad; i += 2) {
-                float64x2_t vx = vld1q_f64(x_s + i);
-                float64x2_t vw = vld1q_f64(w_s + i);
-                float64x2_t vth = vld1q_f64(thresh + i);
-                float64x2_t vwi = vld1q_f64(w_inc + i);
-
-                float64x2_t dpart = vminq_f64(vx, vD);
-                float64x2_t exc = vmaxq_f64(vsubq_f64(vx, vD), vzero);
-                float64x2_t voop = vminq_f64(vfmaq_f64(dpart, exc, vc), vM);
-                float64x2_t vpay = vsubq_f64(vx, voop);
-
-                vst1q_f64(oop_buf + i, voop);
-                vst1q_f64(pay_buf + i, vpay);
-
-                acc_pay = vfmaq_f64(acc_pay, vw, vpay);
-                acc_oop = vfmaq_f64(acc_oop, vw, voop);
-
-                uint64x2_t mask = vcgtq_f64(voop, vth);
-                float64x2_t cat_w = vreinterpretq_f64_u64(vandq_u64(mask, vreinterpretq_u64_f64(vwi)));
-                acc_cat = vaddq_f64(acc_cat, cat_w);
-
-                sl0 = vfmaq_f64(sl0, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va[0]), vzero), vu[0]));
-                sl1 = vfmaq_f64(sl1, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va[1]), vzero), vu[1]));
-                sl2 = vfmaq_f64(sl2, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va[2]), vzero), vu[2]));
-                sl3 = vfmaq_f64(sl3, vw, vminq_f64(vmaxq_f64(vsubq_f64(vpay, va[3]), vzero), vu[3]));
-            }
+            double sum_pay = 0.0, sum_oop = 0.0, sum_cat = 0.0;
+            double sl_raw[4] = {0.0, 0.0, 0.0, 0.0};
+            pass1_plan_neon(
+                x_s, w_s, thresh, w_inc, oop_buf, pay_buf, N_pad,
+                D_ptr[p], c_ptr[p], M_ptr[p], a4, u4,
+                &sum_pay, &sum_oop, &sum_cat, sl_raw
+            );
 
             double *row = pt_out + p * pt_stride;
-            double mean_oop = vaddvq_f64(acc_oop) / W_tot;
-            row[0] = vaddvq_f64(acc_pay) / X_tot;
+            double mean_oop = sum_oop / W_tot;
+            row[0] = sum_pay / X_tot;
             row[1] = mean_oop;
             row[2] = oop_buf[i90];
             row[3] = oop_buf[i95];
@@ -467,13 +675,9 @@ int main(int argc, char **argv) {
             double tail_sum = (W_at_i95 - 0.95 * W_tot) * oop_buf[i95];
             for (uint64_t i = i95 + 1; i < N; ++i) tail_sum += w_s[i] * oop_buf[i];
             row[5] = tail_sum / (0.05 * W_tot);
-            row[6] = (W_inc_pos > 0.0) ? (vaddvq_f64(acc_cat) / W_inc_pos) : 0.0;
+            row[6] = (W_inc_pos > 0.0) ? (sum_cat / W_inc_pos) : 0.0;
 
-            double sl_vals[4] = {
-                vaddvq_f64(sl0) / W_tot, vaddvq_f64(sl1) / W_tot,
-                vaddvq_f64(sl2) / W_tot, vaddvq_f64(sl3) / W_tot
-            };
-            for (uint64_t s = 0; s < S && s < 4; ++s) row[7 + s] = sl_vals[s];
+            for (uint64_t s = 0; s < S && s < 4; ++s) row[7 + s] = sl_raw[s] / W_tot;
             for (uint64_t s = 4; s < S; ++s) {
                 float64x2_t vas = vdupq_n_f64(a_ptr[s]), vus = vdupq_n_f64(u_ptr[s]), acc = vzero;
                 for (uint64_t i = 0; i < N_pad; i += 2) {
@@ -537,32 +741,18 @@ int main(int argc, char **argv) {
                 k4 = mu4 - 3.0 * mu2 * mu2;
             }
 
-            float64x2_t vmp = vdupq_n_f64(mp);
             double s_norm[4] = {1.0, 1.0, 1.0, 1.0};
             for (uint64_t g = 0; g < G; ++g) {
                 if ((smask >> g) & 1ULL) continue;
-                float64x2_t vgg = vdupq_n_f64(gamma_ptr[g]);
-                float64x2_t s_acc = vzero;
+                double s_sum;
                 if (B > 0) {
-                    double *y_eg = tbase + (2ULL + g) * C_pad;
-                    for (uint64_t i = 0; i < N_pad; i += 2) {
-                        float64x2_t voop = vld1q_f64(oop_buf + i);
-                        float64x2_t vw = vld1q_f64(w_s + i);
-                        float64x2_t ve = neon_exp_2d(vmulq_f64(vsubq_f64(voop, vmp), vgg));
-                        s_acc = vfmaq_f64(s_acc, vw, ve);
-                        float64x2_t vwe = vmulq_f64(vw, ve);
-                        y_eg[cid_s[i]] += vgetq_lane_f64(vwe, 0);
-                        y_eg[cid_s[i + 1]] += vgetq_lane_f64(vwe, 1);
-                    }
+                    s_sum = cara_exp_psu_neon(
+                        oop_buf, w_s, cid_s, tbase + (2ULL + g) * C_pad, N_pad, mp, gamma_ptr[g]
+                    );
                 } else {
-                    for (uint64_t i = 0; i < N_pad; i += 2) {
-                        float64x2_t voop = vld1q_f64(oop_buf + i);
-                        float64x2_t vw = vld1q_f64(w_s + i);
-                        float64x2_t ve = neon_exp_2d(vmulq_f64(vsubq_f64(voop, vmp), vgg));
-                        s_acc = vfmaq_f64(s_acc, vw, ve);
-                    }
+                    s_sum = cara_exp_nostore_neon(oop_buf, w_s, N_pad, mp, gamma_ptr[g]);
                 }
-                s_norm[g] = vaddvq_f64(s_acc) / W_tot;
+                s_norm[g] = s_sum / W_tot;
             }
             float64x2_t ln01 = neon_ln_2d(vld1q_f64(s_norm));
             float64x2_t ln23 = neon_ln_2d(vld1q_f64(s_norm + 2));
@@ -642,83 +832,17 @@ int main(int argc, char **argv) {
                     const double *ye2 = (G >= 3) ? (tbase + 4ULL * C_pad) : ye0;
                     const double *ye3 = (G >= 4) ? (tbase + 5ULL * C_pad) : ye0;
 
-                    float64x2_t ap0 = vzero, ap1 = vzero, ap2 = vzero, ap3 = vzero;
-                    float64x2_t ao0 = vzero, ao1 = vzero, ao2 = vzero, ao3 = vzero;
-                    float64x2_t a00 = vzero, a01 = vzero, a02 = vzero, a03 = vzero;
-                    float64x2_t a10 = vzero, a11 = vzero, a12 = vzero, a13 = vzero;
-                    float64x2_t a20 = vzero, a21 = vzero, a22 = vzero, a23 = vzero;
-                    float64x2_t a30 = vzero, a31 = vzero, a32 = vzero, a33 = vzero;
-
-                    for (uint64_t c = 0; c < C_pad; c += 2) {
-                        float64x2_t w0 = vld1q_f64(f0 + c);
-                        float64x2_t w1 = vld1q_f64(f1 + c);
-                        float64x2_t w2 = vld1q_f64(f2 + c);
-                        float64x2_t w3 = vld1q_f64(f3 + c);
-
-                        float64x2_t v = vld1q_f64(yp + c);
-                        ap0 = vfmaq_f64(ap0, w0, v); ap1 = vfmaq_f64(ap1, w1, v);
-                        ap2 = vfmaq_f64(ap2, w2, v); ap3 = vfmaq_f64(ap3, w3, v);
-
-                        v = vld1q_f64(yo + c);
-                        ao0 = vfmaq_f64(ao0, w0, v); ao1 = vfmaq_f64(ao1, w1, v);
-                        ao2 = vfmaq_f64(ao2, w2, v); ao3 = vfmaq_f64(ao3, w3, v);
-
-                        v = vld1q_f64(ye0 + c);
-                        a00 = vfmaq_f64(a00, w0, v); a01 = vfmaq_f64(a01, w1, v);
-                        a02 = vfmaq_f64(a02, w2, v); a03 = vfmaq_f64(a03, w3, v);
-
-                        v = vld1q_f64(ye1 + c);
-                        a10 = vfmaq_f64(a10, w0, v); a11 = vfmaq_f64(a11, w1, v);
-                        a12 = vfmaq_f64(a12, w2, v); a13 = vfmaq_f64(a13, w3, v);
-
-                        v = vld1q_f64(ye2 + c);
-                        a20 = vfmaq_f64(a20, w0, v); a21 = vfmaq_f64(a21, w1, v);
-                        a22 = vfmaq_f64(a22, w2, v); a23 = vfmaq_f64(a23, w3, v);
-
-                        v = vld1q_f64(ye3 + c);
-                        a30 = vfmaq_f64(a30, w0, v); a31 = vfmaq_f64(a31, w1, v);
-                        a32 = vfmaq_f64(a32, w2, v); a33 = vfmaq_f64(a33, w3, v);
-                    }
-
-                    double sp[4] = { vaddvq_f64(ap0), vaddvq_f64(ap1), vaddvq_f64(ap2), vaddvq_f64(ap3) };
-                    double so[4] = { vaddvq_f64(ao0), vaddvq_f64(ao1), vaddvq_f64(ao2), vaddvq_f64(ao3) };
-                    double se[4][4] = {
-                        { vaddvq_f64(a00), vaddvq_f64(a01), vaddvq_f64(a02), vaddvq_f64(a03) },
-                        { vaddvq_f64(a10), vaddvq_f64(a11), vaddvq_f64(a12), vaddvq_f64(a13) },
-                        { vaddvq_f64(a20), vaddvq_f64(a21), vaddvq_f64(a22), vaddvq_f64(a23) },
-                        { vaddvq_f64(a30), vaddvq_f64(a31), vaddvq_f64(a32), vaddvq_f64(a33) }
-                    };
+                    double sp[4], so[4], se[4][4];
+                    boot_dot24_neon(f0, f1, f2, f3, yp, yo, ye0, ye1, ye2, ye3, C_pad, sp, so, se);
 
                     double sm2[4] = {0}, sm3[4] = {0}, sm4[4] = {0};
                     uint64_t smask = smask_tile[t];
                     if (smask != 0ULL) {
-                        const double *ym2 = tbase + 6ULL * C_pad;
-                        const double *ym3 = tbase + 7ULL * C_pad;
-                        const double *ym4 = tbase + 8ULL * C_pad;
-                        float64x2_t m20 = vzero, m21 = vzero, m22 = vzero, m23 = vzero;
-                        float64x2_t m30 = vzero, m31 = vzero, m32 = vzero, m33 = vzero;
-                        float64x2_t m40 = vzero, m41 = vzero, m42 = vzero, m43 = vzero;
-                        for (uint64_t c = 0; c < C_pad; c += 2) {
-                            float64x2_t w0 = vld1q_f64(f0 + c);
-                            float64x2_t w1 = vld1q_f64(f1 + c);
-                            float64x2_t w2 = vld1q_f64(f2 + c);
-                            float64x2_t w3 = vld1q_f64(f3 + c);
-                            float64x2_t v = vld1q_f64(ym2 + c);
-                            m20 = vfmaq_f64(m20, w0, v); m21 = vfmaq_f64(m21, w1, v);
-                            m22 = vfmaq_f64(m22, w2, v); m23 = vfmaq_f64(m23, w3, v);
-                            v = vld1q_f64(ym3 + c);
-                            m30 = vfmaq_f64(m30, w0, v); m31 = vfmaq_f64(m31, w1, v);
-                            m32 = vfmaq_f64(m32, w2, v); m33 = vfmaq_f64(m33, w3, v);
-                            v = vld1q_f64(ym4 + c);
-                            m40 = vfmaq_f64(m40, w0, v); m41 = vfmaq_f64(m41, w1, v);
-                            m42 = vfmaq_f64(m42, w2, v); m43 = vfmaq_f64(m43, w3, v);
-                        }
-                        sm2[0] = vaddvq_f64(m20); sm2[1] = vaddvq_f64(m21);
-                        sm2[2] = vaddvq_f64(m22); sm2[3] = vaddvq_f64(m23);
-                        sm3[0] = vaddvq_f64(m30); sm3[1] = vaddvq_f64(m31);
-                        sm3[2] = vaddvq_f64(m32); sm3[3] = vaddvq_f64(m33);
-                        sm4[0] = vaddvq_f64(m40); sm4[1] = vaddvq_f64(m41);
-                        sm4[2] = vaddvq_f64(m42); sm4[3] = vaddvq_f64(m43);
+                        boot_dot12_neon(
+                            f0, f1, f2, f3,
+                            tbase + 6ULL * C_pad, tbase + 7ULL * C_pad, tbase + 8ULL * C_pad,
+                            C_pad, sm2, sm3, sm4
+                        );
                     }
 
                     double *bm = boot_mat + t * n_metrics * B;

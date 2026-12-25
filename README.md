@@ -6,10 +6,10 @@
 
 **ACA Health Plan Actuarial Value, Out-of-Pocket Tail Risk, Stop-Loss Reinsurance Valuation & CARA Certainty-Equivalent Risk Premium + Rao–Wu Stratified-Cluster Survey Bootstrap in Raw Apple Silicon ARM64 NEON Machine Code.**
 
-`dist/planav_arm64` is a standalone, ad-hoc signed macOS ARM64 Mach-O executable (**16,633 bytes / 16.24 KiB**, **2,340 instructions**, **204 genuine 128-bit FP64 NEON `.2d` opcodes**) emitted directly from pure Python (`silicon/build_planav.py`) with **zero C compiler, zero assembler, zero linker, and zero `libc`/`libm` imports**. All file I/O, TOCTOU-safe post-open `fstat64` aliasing guards before `ftruncate(0)`, anonymous virtual memory allocation, decimal stdout printing, and process exit invoke XNU directly via `svc #0x80`.
+`dist/planav_arm64` is a standalone, ad-hoc signed macOS ARM64 Mach-O executable (**16,633 bytes / 16.24 KiB**, **2,356 instructions**, **264 genuine 128-bit FP64 NEON `.2d` opcodes**) emitted directly from pure Python (`silicon/build_planav.py`) with **zero C compiler, zero assembler, zero linker, and zero `libc`/`libm` imports**. All file I/O, TOCTOU-safe post-open `fstat64` aliasing guards before `ftruncate(0)`, anonymous virtual memory allocation, decimal stdout printing, and process exit invoke XNU directly via `svc #0x80`.
 
 <p align="center">
-  <img src="assets/planav_benchmark.png" alt="CMS PY2026 vs MEPS 2024 Actuarial Value across 6,772 complete-field plans in 30 states, Person OOP & CARA risk premiums with B=10,000 Rao-Wu VARSTR/VARPSU CIs, and 5-rep interleaved compute latency on Apple M5" width="100%">
+  <img src="assets/planav_benchmark.png" alt="CMS PY2026 vs MEPS 2024 Actuarial Value across 6,772 complete-field plans in 30 states, Person OOP & CARA risk premiums with B=10,000 Rao-Wu VARSTR/VARPSU CIs, and 7-rep interleaved compute latency on Apple M5 Max" width="100%">
 </p>
 
 ---
@@ -110,16 +110,16 @@ All **6,772** complete-field Individual On-Exchange plans (**1,556 of 8,328** el
 
 ---
 
-## Interleaved Compute-Only Benchmarks on Apple M5
+## Interleaved Compute-Only Benchmarks on Apple M5 Max
 
-Equal-rep interleaved timing (`reps = 5` rounds of `[ARM64, NEON-C, Scalar-C, Python]` after a full warmup pass of **both** Workload A and Workload B per engine, with `1.5 s` cool-down between Workload A rounds; C baselines compiled with `Apple clang 21.0.0 -Wall -Wextra -Werror` on macOS 27.3.1, `arm64`). All three native engines share the **identical** algorithm (including the fused 4-replicate × 6-channel PSU-aggregated Rao–Wu bootstrap loop in Scalar-C) and measure compute-only via `CNTVCT_EL0` after `mmap`/validation/allocation; Python times the full `run_python_oracle()` call including NumPy workspace allocations. Sourced directly from `data/benchmark_results.json`:
+Equal-rep alternating interleaved timing (`reps = 7` steady-state rounds alternating `[ARM64, NEON-C, Scalar-C]` and `[NEON-C, ARM64, Scalar-C]` plus `Python` after full warmup of **both** Workload A and Workload B per engine, eliminating post-idle DVFS ramp-up bias; C baselines compiled with `Apple clang 21.0.0 -O3 -mcpu=native -Wall -Wextra -Werror` strict IEEE-754 with zero `-ffast-math` on macOS 27.3.1, `arm64`). All three native engines share the **identical** algorithm (including the fused 4-replicate × 6-channel PSU-aggregated Rao–Wu bootstrap loop in Scalar-C) and measure compute-only via `CNTVCT_EL0` after `mmap`/validation/allocation; Python times the full `run_python_oracle()` call including NumPy workspace allocations. Sourced directly from `data/benchmark_results.json`:
 
-| Workload | Raw ARM64 NEON (`16.2 KiB`, `0 libc`) | NEON-Intrinsics C (`<arm_neon.h>`, `-O3`) | Scalar C (`-O3 -fno-tree-vectorize`, matched fused loop) | Python NumPy/SciPy Oracle | ARM64 vs NEON-C | ARM64 vs Scalar-C | ARM64 vs Python |
+| Workload | Raw ARM64 NEON (`16.2 KiB`, `0 libc`) | NEON-Intrinsics C (`<arm_neon.h>`, `-O3 -mcpu=native`) | Scalar C (`-O3 -fno-tree-vectorize`, matched fused loop) | Python NumPy/SciPy Oracle | ARM64 vs NEON-C | ARM64 vs Scalar-C | ARM64 vs Python |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **6,772 Complete-Field Plans Sweep** (`126.5M` person-plan evals, `B=0`) | **`716.64 ms`** (`176.6 M/s`) | `720.31 ms` (`175.7 M/s`) | `1,731.82 ms` (`73.1 M/s`) | `6,149.83 ms` (`20.6 M/s`) | **`1.01×` (tie)** | **`2.42×`** | **`8.58×`** |
-| **Rao–Wu Survey Bootstrap** (`8` tiers $\times$ `264` PSUs $\times$ `B=10,000`) | **`23.55 ms`** (`424.6k /s`) | **`22.98 ms`** (`435.2k /s`) | `33.23 ms` (`300.9k /s`) | `58.67 ms` (`170.5k /s`) | **`0.98×` (tie)** | **`1.41×`** | **`2.49×`** |
+| **6,772 Complete-Field Plans Sweep** (`126.5M` person-plan evals, `B=0`) | **`498.16 ms`** (`254.0 M/s`) | `500.57 ms` (`252.8 M/s`) | `1,226.70 ms` (`103.1 M/s`) | `4,010.53 ms` (`31.6 M/s`) | **`1.005×` (tie)** | **`2.46×`** | **`8.05×`** |
+| **Rao–Wu Survey Bootstrap** (`8` tiers $\times$ `264` PSUs $\times$ `B=10,000`) | `19.46 ms` (`513.9k /s`) | **`18.76 ms`** (`533.0k /s`) | `25.58 ms` (`391.0k /s`) | `41.44 ms` (`241.3k /s`) | **`0.964×` (tie)** | **`1.31×`** | **`2.13×`** |
 
-Leading with the fair apples-to-apples **NEON-C** comparison: raw emitted ARM64 machine code ties `clang -O3 -mcpu=native` hand-written `<arm_neon.h>` within measurement noise on both workloads (`1.01×` on the 6,772-plan sweep, `0.98×` on `B = 10,000` Rao–Wu bootstrap) while cutting binary size in half (`16,633 B` vs `34,224 B`) with zero `libc`/`libm` imports. Against the algorithm-matched Scalar-C baseline (`-fno-tree-vectorize`), pure 128-bit NEON `.2d` vectorization delivers **`2.42×`** on the 6,772-plan sweep and **`1.41×`** on the PSU-aggregated bootstrap.
+Leading with the fair apples-to-apples **NEON-C** comparison: raw emitted ARM64 machine code ties `clang -O3 -mcpu=native` hand-written `<arm_neon.h>` within measurement noise on both workloads (`1.005×` on the 6,772-plan sweep, `0.964×` on `B = 10,000` Rao–Wu bootstrap) while cutting binary size in half (`16,633 B` vs `34,400 B`) with zero `libc`/`libm` imports. Against the algorithm-matched Scalar-C baseline (`-fno-tree-vectorize`), pure 128-bit NEON `.2d` vectorization delivers **`2.46×`** on the 6,772-plan sweep and **`1.31×`** on the PSU-aggregated bootstrap.
 
 ---
 
@@ -139,7 +139,7 @@ Measured across all 15 point metrics (`AV`, `MeanOOP`, `P90`, `P95`, `P99`, `ES_
 
 ## Verified Raw ARM64+NEON Machine Code (`otool -tvj dist/planav_arm64`)
 
-Selected live disassembly from `dist/planav_arm64` (`16,633 B` total, `9,360 B` `__text`, `768 B` `__const`, `2,340` instructions, `204` NEON `.2d` instructions, SHA-256 `c6fb07686bc08079...`):
+Selected live disassembly from `dist/planav_arm64` (`16,633 B` total, `9,424 B` `__text`, `768 B` `__const`, `2,356` instructions, `264` NEON `.2d` instructions, `0` `eor.16b`, `60` `movi.2d #0`, SHA-256 `475bdc066fbecb1b...`):
 
 | Address | Machine Word | Disassembly | Role |
 | :--- | :--- | :--- | :--- |
@@ -171,7 +171,7 @@ Selected live disassembly from `dist/planav_arm64` (`16,633 B` total, `9,360 B` 
 3. **Static Re-Adjudication (No Moral Hazard or Plan Selection):** Holding `TOTEXP24` fixed across plans abstracts from utilization responses to cost sharing and adverse/advantageous sorting across metal tiers (Einav, Finkelstein & Cullen 2010). Stop-loss expectations likewise reflect population-wide MEPS risk rather than selected individual-market enrollees.
 4. **Spending-vs-Plan Nominal Vintage Gap (2024 MEPS vs. PY2026 CMS):** We evaluate unadjusted 2024 MEPS expenditures directly against PY2026 CMS nominal deductibles and MOOP caps (`$10,600` individual cap) so every figure reproduces from pinned primary files without assumed inflation factors. Positive medical spending growth between 2024 and 2026 would raise stylized AVs and stop-loss attachment probabilities relative to unadjusted 2024 spending.
 5. **Portability & Native Performance Trade-Offs:**
-   - Across 5 interleaved rounds on Apple M5, `dist/planav_arm64` effectively ties hand-written `<arm_neon.h>` NEON-C (`1.01×` on the 6,772-plan sweep, `0.98×` on `B = 10,000` Rao–Wu bootstrap).
+   - Across 7 alternating interleaved rounds on Apple M5 Max, `dist/planav_arm64` effectively ties hand-written `<arm_neon.h>` NEON-C (`1.005×` on the 6,772-plan sweep, `0.964×` on `B = 10,000` Rao–Wu bootstrap).
    - `dist/planav_arm64` is macOS Apple Silicon (`arm64`) only; Linux/x86_64 users should compile the matched portable C baseline (`baselines/c/planav_c.c`), which includes an `#if defined(__aarch64__)` timer guard with `CLOCK_MONOTONIC` fallback.
 
 ---
@@ -183,7 +183,7 @@ Selected live disassembly from `dist/planav_arm64` (`16,633 B` total, `9,360 B` 
 # matched C baselines, 35 pytest safety/regression/Class-A parity tests, receipt/SHA-256/lint/LF checks):
 bash scripts/verify.sh
 
-# Re-run 5-rep interleaved benchmarks & regenerate chart from live runs:
+# Re-run 7-rep alternating interleaved benchmarks & regenerate chart from live runs:
 .venv/bin/python scripts/benchmark_and_plot.py
 ```
 
@@ -191,13 +191,25 @@ bash scripts/verify.sh
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (planav-silicon):** **No for general production (`1.01×`, statistical tie vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Exact tie (1.01× on 6,772 plans; 0.98× on B=10k bootstrap) against matched NEON-C; Rust/C + NEON captures 100% of the 2.4× vs scalar C and 8.6× vs Python speedup. Virtually all of the speedup over scalar C (`2.42×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,633 B` zero-libc Mach-O footprint and direct instruction-level auditability.
+> **Empirical Verdict (planav-silicon):** **No for general production (`1.005×`, statistical tie vs matched NEON-C / LLVM on Apple M5 Max) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Exact tie (`1.005×` on 6,772 plans; `0.964×` on `B = 10k` bootstrap) against matched strict-IEEE-754 NEON-C; Rust/C + NEON captures 100% of the `2.46×` vs scalar C and `8.05×` vs Python speedup. Virtually all of the speedup over scalar C (`2.46×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,633 B` zero-libc Mach-O footprint and direct instruction-level auditability.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`6,772 ACA Plans Sweep (126.5M person-plan evals)`) | **`716.64 ms`** (`1.00×`) | `720.31 ms` (**`1.01×`**) | `1,731.82 ms` (`2.42×`) | 6,149.83 ms (`8.6×` vs Python NumPy/SciPy) |
-| **Binary Footprint & Imports** | **`16,633 B`**, `372` NEON/Q ops, **`0` libc/libm imports** | `34,224 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`6,772 ACA Plans Sweep (126.5M person-plan evals)`) | **`498.16 ms`** (`1.00×`) | `500.57 ms` (**`1.005×`**) | `1,226.70 ms` (`2.46×`) | 4,010.53 ms (`8.05×` vs Python NumPy/SciPy) |
+| **Binary Footprint & Imports** | **`16,633 B`**, `370` NEON/Q ops, **`0` libc/libm imports** | `34,400 B` (`clang`/LLVM; same backend as `rustc`) | `34,248 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+### Complete 66/66 Apple M5 Max Census Receipt (Dec 25, 2026)
+
+| Field | Live Single-Machine Apple M5 Max Value |
+| :--- | :--- |
+| **`arm64_ms`** | `498.16 ms` (`6,772`-plan sweep, 7-rep alternating median; `19.46 ms` on `B = 10,000` Rao–Wu bootstrap) |
+| **`fair_c_ms`** | `500.57 ms` (`clang -O3 -mcpu=native` NEON-C, 7-rep alternating median; `18.76 ms` on `B = 10,000` bootstrap) |
+| **`live_ratio`** | **`1.005×`** (`500.573 / 498.157`; `0.964×` on `B = 10,000` bootstrap) |
+| **`prior_ratio`** | `1.005×` (`720.31 / 716.64 ms` on Apple M5, 5-rep; `0.976×` on `B = 10,000` bootstrap) |
+| **`handicap_fixed`** | Symmetric: ARM64 replaced 60 `eor.16b` non-zeroing stalls with `movi.2d #0`, inlined branchless `_heapsort_f64` sift, and converted `_heapsort_xwic`/`_es95_loop`/`_rw_stratum_loop`/`_agg_op_loop` to 1-branch loops; NEON-C extracted `restrict`-qualified zero-spill kernel helpers (`pass1_plan_neon`, `cara_exp_*`, `boot_dot24_neon`, `boot_dot12_neon`) and matched hole-shifting heapsort; harness replaced post-sleep fixed order with 7-rep alternating steady-state interleaving |
+| **`c_ffast_math_check`** | **PASS** — zero `-ffast-math`/`-Ofast`/unsafe-math flags (`clang -O3 -mcpu=native -Wall -Wextra -Werror`, strict IEEE-754 FP64; `max_rel = 1.05e-15` sweep / `0.00e+00` bootstrap CIs vs ARM64) |
+| **`verdict`** | **Statistical tie (`1.005×`)** — matched NEON-C / Rust (`std::arch::aarch64`) is the pragmatic production choice; raw ARM64+NEON's value is the `16,633 B` zero-libc Mach-O binary |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
 

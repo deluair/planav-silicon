@@ -186,28 +186,24 @@ def emit_heapsort_xwic_subroutine(asm: Arm64Asm, fn_label: str = "_heapsort_xwic
     sift_loop = f"{fn_label}_sift_loop"
     sift_ret = f"{fn_label}_sift_ret"
     chk_right = f"{fn_label}_sift_right"
-    do_swap = f"{fn_label}_sift_swap"
     asm.label(sift_lbl)
-    asm.label(sift_loop)
     asm.lsl_imm(8, 6, 1)
     asm.add_imm(8, 8, 1)  # child = 2 * root + 1
     asm.cmp(8, 7)
     asm.b_cond("hs", sift_ret)
+    asm.label(sift_loop)
     asm.ldr_d_reg_lsl3(0, 0, 8)  # d0 = x[child]
     asm.add_imm(9, 8, 1)
     asm.cmp(9, 7)
     asm.b_cond("hs", chk_right)
     asm.ldr_d_reg_lsl3(1, 0, 9)  # d1 = x[child+1]
     asm.fcmp_d(1, 0)
-    asm.b_cond("ls", chk_right)
-    asm.mov(8, 9)
-    asm.fmov_d(0, 1)
+    asm.csel(8, 9, 8, "gt")      # branchless best = (x[child+1] > x[child]) ? child+1 : child
+    asm.fmax_d(0, 0, 1)          # branchless max(x[child], x[child+1])
     asm.label(chk_right)
     asm.ldr_d_reg_lsl3(2, 0, 6)  # d2 = x[root]
     asm.fcmp_d(0, 2)
-    asm.b_cond("gt", do_swap)
-    asm.b(sift_ret)
-    asm.label(do_swap)
+    asm.b_cond("ls", sift_ret)
     for arr_reg in (0, 1, 2):
         asm.ldr_d_reg_lsl3(3, arr_reg, 6)
         asm.ldr_d_reg_lsl3(4, arr_reg, 8)
@@ -218,81 +214,81 @@ def emit_heapsort_xwic_subroutine(asm: Arm64Asm, fn_label: str = "_heapsort_xwic
     asm.str_w_reg_lsl2(11, 3, 6)
     asm.str_w_reg_lsl2(10, 3, 8)
     asm.mov(6, 8)
-    asm.b(sift_loop)
+    asm.lsl_imm(8, 6, 1)
+    asm.add_imm(8, 8, 1)
+    asm.cmp(8, 7)
+    asm.b_cond("lo", sift_loop)
     asm.label(sift_ret)
     asm.ret()
 
 
 def emit_heapsort_f64_subroutine(asm: Arm64Asm, fn_label: str = "_heapsort_f64") -> None:
-    """In-place ascending heapsort of a single FP64 array arr[0..n-1].
+    """In-place ascending heapsort of a single FP64 array arr[0..n-1] (inlined branchless sift).
 
     Input: x0 = arr_ptr, x1 = n
     Preserves x19-x28, FP, LR. Clobbers x2-x10, d0-d3.
     """
+    def _emit_inline_sift(tag: str) -> None:
+        # Inlined register-cached Floyd/Knuth hole-shifting sift-down: x5=root, x6=limit
+        s_loop = f"{fn_label}_{tag}_loop"
+        s_store = f"{fn_label}_{tag}_store"
+        s_done = f"{fn_label}_{tag}_done"
+        s_right = f"{fn_label}_{tag}_right"
+        asm.lsl_imm(7, 5, 1)
+        asm.add_imm(7, 7, 1)
+        asm.cmp(7, 6)
+        asm.b_cond("hs", s_done)
+        asm.ldr_d_reg_lsl3(2, 0, 5)  # d2 = val = a[root]
+        asm.label(s_loop)
+        asm.ldr_d_reg_lsl3(0, 0, 7)
+        asm.add_imm(8, 7, 1)
+        asm.cmp(8, 6)
+        asm.b_cond("hs", s_right)
+        asm.ldr_d_reg_lsl3(1, 0, 8)
+        asm.fcmp_d(1, 0)
+        asm.csel(7, 8, 7, "gt")  # branchless best = (a[child+1] > a[child]) ? child+1 : child
+        asm.fmax_d(0, 0, 1)      # branchless max(a[child], a[child+1])
+        asm.label(s_right)
+        asm.fcmp_d(0, 2)
+        asm.b_cond("ls", s_store)
+        asm.str_d_reg_lsl3(0, 0, 5)
+        asm.mov(5, 7)
+        asm.lsl_imm(7, 5, 1)
+        asm.add_imm(7, 7, 1)
+        asm.cmp(7, 6)
+        asm.b_cond("lo", s_loop)
+        asm.label(s_store)
+        asm.str_d_reg_lsl3(2, 0, 5)
+        asm.label(s_done)
+
     asm.label(fn_label)
-    asm.stp_pre(FP, LR, SP, -16)
     asm.cmp_imm(1, 1)
     done_lbl = f"{fn_label}_done"
     asm.b_cond("ls", done_lbl)
 
-    asm.lsr_imm(4, 1, 1)  # start = n // 2
+    asm.lsr_imm(4, 1, 1)  # start = n // 2 (always >= 1 since n >= 2)
+    asm.mov(6, 1)         # limit = n
     build_loop = f"{fn_label}_build"
-    ext_init = f"{fn_label}_ext_init"
     asm.label(build_loop)
-    asm.cbz(4, ext_init)
     asm.sub_imm(4, 4, 1)
     asm.mov(5, 4)
-    asm.mov(6, 1)
-    asm.bl(f"{fn_label}_sift")
-    asm.b(build_loop)
+    _emit_inline_sift("b")
+    asm.cbnz(4, build_loop)
 
-    asm.label(ext_init)
-    asm.sub_imm(4, 1, 1)
+    asm.sub_imm(4, 1, 1)  # end = n - 1 (always >= 1)
     ext_loop = f"{fn_label}_ext"
     asm.label(ext_loop)
-    asm.cbz(4, done_lbl)
     asm.ldr_d(0, 0, 0)
     asm.ldr_d_reg_lsl3(1, 0, 4)
     asm.str_d(1, 0, 0)
     asm.str_d_reg_lsl3(0, 0, 4)
     asm.movz(5, 0)
     asm.mov(6, 4)
-    asm.bl(f"{fn_label}_sift")
-    asm.sub_imm(4, 4, 1)
-    asm.b(ext_loop)
+    _emit_inline_sift("e")
+    asm.subs_imm(4, 4, 1)
+    asm.b_cond("ne", ext_loop)
 
     asm.label(done_lbl)
-    asm.ldp_post(FP, LR, SP, 16)
-    asm.ret()
-
-    # Register-cached sift-down (Floyd/Knuth hole-shifting: 1 load + 1 store per level, not 2+2)
-    sift_lbl = f"{fn_label}_sift"
-    sift_loop = f"{fn_label}_sift_loop"
-    sift_ret = f"{fn_label}_sift_ret"
-    chk_right = f"{fn_label}_sift_right"
-    asm.label(sift_lbl)
-    asm.ldr_d_reg_lsl3(2, 0, 5)  # d2 = val = a[root] (held in register!)
-    asm.label(sift_loop)
-    asm.lsl_imm(7, 5, 1)
-    asm.add_imm(7, 7, 1)
-    asm.cmp(7, 6)
-    asm.b_cond("hs", sift_ret)
-    asm.ldr_d_reg_lsl3(0, 0, 7)
-    asm.add_imm(8, 7, 1)
-    asm.cmp(8, 6)
-    asm.b_cond("hs", chk_right)
-    asm.ldr_d_reg_lsl3(1, 0, 8)
-    asm.fcmp_d(1, 0)
-    asm.csel(7, 8, 7, "gt")  # branchless best = (a[child+1] > a[child]) ? child+1 : child
-    asm.fmax_d(0, 0, 1)      # branchless max(a[child], a[child+1]) (all bootstrap values finite!)
-    asm.label(chk_right)
-    asm.fcmp_d(0, 2)
-    asm.b_cond("ls", sift_ret)
-    asm.str_d_reg_lsl3(0, 0, 5)
-    asm.mov(5, 7)
-    asm.b(sift_loop)
-    asm.label(sift_ret)
-    asm.str_d_reg_lsl3(2, 0, 5)
     asm.ret()
 
 
@@ -1042,7 +1038,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(10, 28, CTX_W_S)
     asm.ldr(14, 28, CTX_N_PAD)
     asm.lsr_imm(14, 14, 1)
-    asm.eor_v16b(1, 1, 1)      # v1 = X_tot.2d
+    asm.movi_2d_zero(1)        # v1 = X_tot.2d
     asm.label("_prep_xtot_loop")
     asm.ldr_q_post(6, 9, 16)
     asm.ldr_q_post(7, 10, 16)
@@ -1118,7 +1114,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(10, 28, CTX_WX_C)
     asm.ldr(11, 28, CTX_C_PAD)
     asm.lsr_imm(11, 11, 1)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.label("_zero_wc_loop")
     asm.str_q_post(0, 9, 16)
     asm.str_q_post(0, 10, 16)
@@ -1199,7 +1195,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.movz(11, 9)
     asm.mul(11, 11, 10)
     asm.lsr_imm(11, 11, 1)    # (9 * C_pad) / 2 16-byte chunks
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.label("_zero_tbase_loop")
     asm.str_q_post(0, 12, 16)
     asm.subs_imm(11, 11, 1)
@@ -1223,19 +1219,19 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_reg_lsl3(30, 9, 20)
     asm.dup_2d_elem0(30, 30)
 
-    asm.eor_v16b(31, 31, 31)
-    asm.eor_v16b(24, 24, 24)
-    asm.eor_v16b(25, 25, 25)
-    asm.eor_v16b(26, 26, 26)
+    asm.movi_2d_zero(31)
+    asm.movi_2d_zero(24)
+    asm.movi_2d_zero(25)
+    asm.movi_2d_zero(26)
     for reg in (16, 17, 18, 19):
-        asm.eor_v16b(reg, reg, reg)
+        asm.movi_2d_zero(reg)
 
     asm.ldr(9, 28, CTX_A_PTR)
     asm.ldr(10, 28, CTX_U_PTR)
     asm.ldr(11, 28, CTX_S)
     for s_idx in range(4):
-        asm.eor_v16b(8 + s_idx, 8 + s_idx, 8 + s_idx)
-        asm.eor_v16b(12 + s_idx, 12 + s_idx, 12 + s_idx)
+        asm.movi_2d_zero(8 + s_idx)
+        asm.movi_2d_zero(12 + s_idx)
         skip_s = f"_p1_sl_skip_{s_idx}"
         asm.cmp_imm(11, s_idx)
         asm.b_cond("ls", skip_s)
@@ -1306,7 +1302,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(9, 28, CTX_U_PTR)
     asm.ldr_d_reg_lsl3(9, 9, 12)
     asm.dup_2d_elem0(9, 9)
-    asm.eor_v16b(16, 16, 16)
+    asm.movi_2d_zero(16)
     asm.mov(13, 22)
     asm.ldr(14, 28, CTX_W_S)
     asm.ldr(15, 28, CTX_N_PAD)
@@ -1367,15 +1363,18 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
 
     asm.add_imm(9, 9, 1)
     asm.ldr(10, 28, CTX_N)
-    asm.ldr(11, 28, CTX_W_S)
-    asm.label("_es95_loop")
     asm.cmp(9, 10)
     asm.b_cond("hs", "_es95_done")
-    asm.ldr_d_reg_lsl3(2, 21, 9)
-    asm.ldr_d_reg_lsl3(3, 11, 9)
+    asm.sub(10, 10, 9)
+    asm.add(12, 21, 9, shift_lsl=3)
+    asm.ldr(11, 28, CTX_W_S)
+    asm.add(11, 11, 9, shift_lsl=3)
+    asm.label("_es95_loop")
+    asm.ldr_d_post(2, 12, 8)
+    asm.ldr_d_post(3, 11, 8)
     asm.fmadd_d(0, 2, 3, 0)
-    asm.add_imm(9, 9, 1)
-    asm.b("_es95_loop")
+    asm.subs_imm(10, 10, 1)
+    asm.b_cond("ne", "_es95_loop")
     asm.label("_es95_done")
     asm.ldr_d_lit(3, c_005)
     asm.fmul_d(3, 3, 1)
@@ -1416,7 +1415,6 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.add(14, 23, 13, shift_lsl=3)  # x14 = Y_pay (slot 1)
     asm.ldr(15, 28, CTX_N)
     asm.label("_agg_op_loop")
-    asm.cbz(15, "_skip_agg_op")
     asm.ldr_d_post(0, 9, 8)   # oop_i
     asm.ldr_d_post(1, 10, 8)  # pay_i
     asm.ldr_d_post(2, 11, 8)  # w_i
@@ -1427,8 +1425,8 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_reg_lsl3(4, 14, 16)
     asm.fmadd_d(4, 1, 2, 4)
     asm.str_d_reg_lsl3(4, 14, 16)
-    asm.sub_imm(15, 15, 1)
-    asm.b("_agg_op_loop")
+    asm.subs_imm(15, 15, 1)
+    asm.b_cond("ne", "_agg_op_loop")
     asm.label("_skip_agg_op")
 
     # -------------------------------------------------------------------------
@@ -1573,7 +1571,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_reg_lsl3(6, 9, 12)
     asm.dup_2d_elem0(6, 6)
 
-    asm.eor_v16b(8, 8, 8)         # v8 = S_acc = 0.0
+    asm.movi_2d_zero(8)           # v8 = S_acc = 0.0
     asm.mov(9, 21)                # oop_ptr
     asm.ldr(10, 28, CTX_W_S)      # w_ptr
     asm.ldr(15, 28, CTX_N_PAD)
@@ -1736,7 +1734,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(10, 28, CTX_C_PAD)
     asm.add_imm(10, 10, 3)
     asm.lsr_imm(10, 10, 2)           # number of 16-byte chunks (4 uint32s per store)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.label("_cnt_zero_loop")
     asm.str_q_post(0, 9, 16)
     asm.subs_imm(10, 10, 1)
@@ -1759,7 +1757,6 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.movz(23, 0)                  # x23 = off (cluster offset)
 
     asm.label("_rw_stratum_loop")
-    asm.cbz(12, "_rw_strata_done")
     asm.ldr_w_post(24, 10, 4)        # x24 = mh = stratum_sizes[h]
     asm.cmp_imm(24, 1)
     asm.b_cond("hi", "_rw_mh_ge2")
@@ -1768,8 +1765,9 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_lit(0, c_one)
     asm.str_d_reg_lsl3(0, 22, 23)
     asm.add_imm(23, 23, 1)
-    asm.sub_imm(12, 12, 1)
-    asm.b("_rw_stratum_loop")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", "_rw_stratum_loop")
+    asm.b("_rw_strata_done")
 
     # mh >= 2: draw (mh - 1) PSUs via SplitMix64, then f_r[off + j] = cnt[off + j] * (mh / (mh - 1))
     asm.label("_rw_mh_ge2")
@@ -1810,8 +1808,8 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.b_cond("lo", "_rw_scale_loop")
 
     asm.add(23, 23, 24)              # off += mh
-    asm.sub_imm(12, 12, 1)
-    asm.b("_rw_stratum_loop")
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", "_rw_stratum_loop")
 
     asm.label("_rw_strata_done")
     asm.str(9, 28, CTX_RNG_STATE)
@@ -1830,8 +1828,8 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(12, 28, CTX_W_C)
     asm.ldr(13, 28, CTX_WX_C)
     asm.lsr_imm(14, 11, 1)
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
     asm.label("_wb_sum_loop")
     asm.ldr_q_post(2, 9, 16)
     asm.ldr_q_post(3, 12, 16)
@@ -1902,7 +1900,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.csel(5, 5, 2, "hs")
 
     for vreg in range(8, 32):
-        asm.eor_v16b(vreg, vreg, vreg)
+        asm.movi_2d_zero(vreg)
 
     asm.lsr_imm(15, 10, 1)           # vec_iters = C_pad / 2
 
@@ -1971,7 +1969,7 @@ def build_planav_binary(out_path: pathlib.Path) -> dict:
     asm.add(2, 1, 11)                # Y_m4
 
     for vreg in range(8, 20):
-        asm.eor_v16b(vreg, vreg, vreg)
+        asm.movi_2d_zero(vreg)
 
     asm.lsr_imm(15, 10, 1)
     asm.label("_boot_dot12_loop")
