@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Keep Python assertions active even when the caller enables optimization.
+unset PYTHONOPTIMIZE
 # Mandatory 6-Gate Local Verification Pipeline for planav-silicon (100% local, $0 CI spend).
 set -euo pipefail
 
